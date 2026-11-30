@@ -316,6 +316,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
     const manager = new P2PTransferManager((targetIdentity, payload) => {
       try {
+        if (!room || room.state !== "connected" || !room.localParticipant) return;
         const fromIdentity = room.localParticipant?.identity || localParticipant.identity;
         const str = JSON.stringify({
           voxaP2P: true,
@@ -324,7 +325,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
           ...payload,
         });
         const bytes = new TextEncoder().encode(str);
-        room.localParticipant.publishData(bytes, { reliable: true });
+        room.localParticipant.publishData(bytes, { reliable: true }).catch(() => {});
       } catch (err) {
         console.warn("P2P sinyal iletim hatası:", err);
       }
@@ -334,7 +335,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
     // DataChannel üzerinden avatar yayınlama yardımcısı
     const broadcastAvatar = (avatarData: string | null) => {
-      if (!room?.localParticipant) return;
+      if (!room || room.state !== "connected" || !room.localParticipant) return;
       try {
         const payload = JSON.stringify({
           type: "VOXA_AVATAR",
@@ -461,6 +462,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     // Odadaki mevcut katılımcılardan avatarlarını talep et ve kendi avatarımızı yayınla
     const syncTimer = setTimeout(() => {
       try {
+        if (!room || room.state !== "connected" || !room.localParticipant) return;
         const reqPayload = JSON.stringify({ type: "VOXA_AVATAR_REQ" });
         room.localParticipant.publishData(new TextEncoder().encode(reqPayload), {
           reliable: true,
@@ -526,7 +528,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     roomAvatarRef.current = avatarDataUrl;
     storeAvatar(avatarDataUrl);
 
-    if (room?.localParticipant) {
+    if (room?.localParticipant && room.state === "connected") {
       // 1. DataChannel ile odaya canlı yayınla (0 gecikme)
       try {
         const payload = JSON.stringify({
@@ -568,7 +570,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     roomAvatarRef.current = null;
     clearStoredAvatar();
 
-    if (room?.localParticipant) {
+    if (room?.localParticipant && room.state === "connected") {
       try {
         const payload = JSON.stringify({
           type: "VOXA_AVATAR",
