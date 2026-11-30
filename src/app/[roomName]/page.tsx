@@ -1219,7 +1219,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                 ? "bg-red-600 text-white border-red-500 shadow-md shadow-red-600/25"
                 : "bg-[#1e1f22] hover:bg-[#35373c] text-white border-[#313338]"
             }`}
-            title="YouTube Birlikte Müzik Dinleme (Sınırsız & Ücretsiz)"
+            title="YouTube Birlikte Müzik"
           >
             <Music className={`w-4 h-4 ${musicDrawerOpen ? "text-white" : "text-red-500"}`} />
             <span className="hidden sm:inline">Müzik</span>
@@ -2478,54 +2478,104 @@ function RoomContainer() {
 
   const [token, setToken] = useState<string>("");
   const [wsUrl, setWsUrl] = useState<string>("");
+  const [accountId, setAccountId] = useState<string>("");
+  const [connectKey, setConnectKey] = useState<number>(0);
   const [error, setError] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
+  const retryRef = useRef<number>(0);
+
+  // WebRTC / LiveKit geçici motor kapanma hatalarını yakala
+  useEffect(() => {
+    const handleRejection = (e: PromiseRejectionEvent) => {
+      const msg = e.reason?.message || "";
+      const name = e.reason?.name || "";
+      if (
+        msg.includes("PC manager is closed") ||
+        name === "UnexpectedConnectionState" ||
+        msg.includes("cannot negotiate on closed engine") ||
+        name === "NegotiationError"
+      ) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("unhandledrejection", handleRejection);
+    return () => window.removeEventListener("unhandledrejection", handleRejection);
+  }, []);
+
+  const loadToken = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError("");
+      const res = await fetch(
+        `/api/token?room=${encodeURIComponent(roomName)}&username=${encodeURIComponent(username)}`
+      );
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Token alma başarısız oldu.");
+      }
+
+      setToken(data.token);
+      setWsUrl(data.wsUrl || process.env.NEXT_PUBLIC_LIVEKIT_URL || "");
+      setAccountId(data.accountId || "");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Bağlantı hatası oluştu.";
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  }, [roomName, username]);
 
   useEffect(() => {
-    let isMounted = true;
-
     if (!usernameParam) {
       router.replace(`/?room=${encodeURIComponent(roomName)}`);
       return;
     }
 
-    async function fetchToken() {
-      try {
-        setLoading(true);
-        setError("");
-        const res = await fetch(
-          `/api/token?room=${encodeURIComponent(roomName)}&username=${encodeURIComponent(username)}`
-        );
-        const data = await res.json();
-
-        if (!res.ok) {
-          throw new Error(data.error || "Token alma başarısız oldu.");
-        }
-
-        if (isMounted) {
-          setToken(data.token);
-          setWsUrl(data.wsUrl || process.env.NEXT_PUBLIC_LIVEKIT_URL || "");
-        }
-      } catch (err: unknown) {
-        if (isMounted) {
-          const msg = err instanceof Error ? err.message : "Bağlantı hatası oluştu.";
-          setError(msg);
-        }
-      } finally {
-        if (isMounted) {
-          setLoading(false);
-        }
-      }
-    }
-
     if (roomName && username) {
-      fetchToken();
+      loadToken();
     }
+  }, [roomName, username, usernameParam, router, loadToken]);
 
-    return () => {
-      isMounted = false;
-    };
-  }, [roomName, username, usernameParam, router]);
+  // Kota (429) veya bağlantı hatası alındığında hesabı raporla ve temiz remount ile tekrar dene
+  const reportAndRetry = useCallback(
+    async (err: unknown) => {
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      const isQuotaOrConn =
+        msg.includes("429") ||
+        msg.includes("too many") ||
+        msg.includes("quota") ||
+        msg.includes("limit") ||
+        msg.includes("connectionerror") ||
+        msg.includes("websocket error") ||
+        msg.includes("server unreachable");
+
+      console.warn("LiveKit Room bağlantı hatası alındı:", err);
+
+      // Kota veya bağlantı dışı hatalarda (mikrofon izni vb.) dokunma
+      if (!isQuotaOrConn || retryRef.current >= 3) {
+        setError("Oda bağlantısı kurulamadı. Lütfen sayfayı yenileyin.");
+        return;
+      }
+
+      retryRef.current++;
+      setLoading(true);
+
+      if (accountId) {
+        await fetch("/api/account/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accountId, room: roomName }),
+        }).catch(() => {});
+      }
+
+      // Backoff gecikmesi
+      await new Promise((r) => setTimeout(r, 1000 * retryRef.current));
+      await loadToken();
+      setConnectKey((k) => k + 1); // LiveKitRoom'u temiz bir şekilde remount et
+    },
+    [accountId, roomName, loadToken]
+  );
 
   if (loading) {
     return (
@@ -2555,6 +2605,7 @@ function RoomContainer() {
 
   return (
     <LiveKitRoom
+      key={connectKey}
       video={false}
       audio={{
         echoCancellation: true,
@@ -2572,6 +2623,7 @@ function RoomContainer() {
       }}
       token={token}
       serverUrl={wsUrl}
+      onError={reportAndRetry}
       data-lk-theme="default"
       className="h-screen w-screen"
     >

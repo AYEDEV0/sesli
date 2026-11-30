@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createRoomToken } from "@/lib/livekit-pool";
+import { createRoomToken, markAccountAsExhausted } from "@/lib/livekit-pool";
+import { kvDel } from "@/lib/kv";
 
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams;
     const rawRoom = searchParams.get("room");
     const rawUsername = searchParams.get("username");
+    const failedAccountId = searchParams.get("failedAccountId");
 
     if (!rawRoom || !rawUsername) {
       return NextResponse.json(
@@ -22,6 +24,12 @@ export async function GET(request: NextRequest) {
         { error: "Geçerli bir oda ismi ve kullanıcı adı girin." },
         { status: 400 }
       );
+    }
+
+    // İstemcide bağlantı 429 veya kopma hatası verdiyse o hesabı düşür ve odayı yeniden ata
+    if (failedAccountId) {
+      await markAccountAsExhausted(failedAccountId);
+      await kvDel(`room_assigned:${room}`);
     }
 
     const result = await createRoomToken(room, username);

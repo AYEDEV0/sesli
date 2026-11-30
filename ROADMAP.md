@@ -74,6 +74,20 @@ Bu belge; Voxa projesinde bugüne kadar tamamlanan tüm mimari yenilikleri, tekn
   - **Web Chromium File System Access API:** Standart tarayıcılarda (Chrome, Edge vb.) `window.showSaveFilePicker` ile kullanıcının dosyanın kaydedileceği klasörü ve ismi bizzat seçebilmesi sağlandı.
   - **Lightbox Orijinal Görsel İndirme:** Lightbox büyütme penceresindeki indirme butonu, 320px önizleme yerine tam boyutlu orijinal görseli indirecek şekilde güncellendi.
 
+### 10. 🎵 YouTube Jam (Birlikte Müzik Dinleme & Video İzleme) — Tam Entegrasyon & Dayanıklılık
+- [x] **Durum:** Tamamlandı
+- **Neden YouTube?:** Spotify'ın Premium hesap zorunluluğu, 30 saniye önizleme kısıtı ve masaüstü/web DRM uyumsuzlukları yerine YouTube Data API v3 ve YouTube IFrame Player entegre edildi.
+- **Yapılanlar:**
+  - **Sınırsız & Ücretsiz:** Kullanıcıların Spotify Premium hesabı açmasına veya oturum bağlamasına gerek kalmadan milyonlarca şarkı baştan sona tam süreyle dinlenebilir.
+  - **Sadeleştirilmiş Minimalist Başlık:** Modal başlığındaki gereksiz etiket ve uzun açıklamalar temizlenerek şık ve sade bir "YouTube Jam" başlığına geçildi.
+  - **Arama Menüsünden Bağımsız Yüzen Video (Picture-in-Picture):** Arama çekmecesi kapatılsa dahi sağ alt köşede (`bottom-24 right-6`) izlenebilen, fare üzerine geldiğinde video başlığı ve kapatma (`X`) butonu sunan yüzen video önizleme penceresi eklendi. Hem mini oynatıcıya hem de modala tek tıkla videoyu açıp kapatan butonlar yerleştirildi.
+  - **Konuşurken Ses Kısma (Audio Ducking) Ayarı:** Ses kısılmasından rahatsız olan kullanıcılar için mikrofon simgesiyle tek tıkla açılıp kapanabilen ve tercihi `localStorage` (`voxa_audio_ducking`) üzerinde hatırlanan ducking kontrolü eklendi. Varsayılan olarak kapalı tutuldu.
+  - **Kuyruk State Kapanımı (Stale Closure) Çözümü:** Şarkı bittiğinde YouTube IFrame API'nin eski state closure'ı nedeniyle kuyruğu boşaltması sorunu `useRef` ve fonksiyonel state yönetimi ile çözüldü; şarkı bitince sıradaki parçalar otomatik ve odadaki herkesle senkronize şekilde çalmaya devam eder.
+  - **Ortak Kuyruk Temizleme (`VOXA_YT_QUEUE_CLEAR`):** Odadaki katılımcıların kuyruğu toplu temizleyebilmesi ve anında senkronize olması sağlandı.
+  - **React DOM Çökmesi (Failed to execute 'insertBefore') Çözümü:** YouTube IFrame SDK'sının DOM düğümünü değiştirmesi sonucu React'ın video penceresi açılırken çökmesi engellendi; oynatıcı izole bir yuvaya alındı ve kontrol çubuğu DOM'da sabit tutuldu.
+  - **Küçük Resim (Thumbnail) 404 Koruması:** `hqdefault.jpg` bulunamama durumlarına karşı `mqdefault.jpg` standardına geçildi ve tüm `<img>` etiketlerine `onError` emniyeti eklendi.
+  - **Netlify Secrets Scanning Güvenlik Çözümü:** Kod içi sabit anahtarlar temizlenerek doğrudan `process.env.YOUTUBE_API_KEY` ortam değişkeni üzerinden güvenli okuma sağlandı.
+
 
 ---
 
@@ -137,45 +151,3 @@ Projeye bir sonraki aşamada devam edildiğinde sırasıyla uygulanacak özellik
 - **Uygulama Adımları:**
   - `@livekit/client` yerleşik `E2EEManager` ve Web Worker motoru kullanılacak.
   - Odaya girişte opsiyonel bir "Şifreleme Parolası (Passphrase)" alanı eklenecek.
-
----
-
-### 7. 🎵 YouTube Jam (Birlikte Müzik Dinleme - Sınırsız & %100 Ücretsiz)
-- [x] **Durum:** Tamamlandı (YouTube Data API v3 & YouTube IFrame Player ile Sınırsız Dinleme)
-- **Neden YouTube?:** Spotify'ın Premium hesap zorunluluğu, 30 saniye önizleme kısıtı ve masaüstü/web DRM uyumsuzlukları yerine YouTube Data API v3 ve YouTube IFrame Player entegre edildi.
-- **Yapılanlar:**
-  - **Sınırsız & Ücretsiz:** Kullanıcıların Spotify Premium hesabı açmasına veya oturum bağlamasına gerek kalmadan milyonlarca şarkı baştan sona tam süreyle dinlenebilir.
-  - **YouTube Data API v3 Arama (`src/app/api/youtube/search/route.ts`):** Şarkı veya video arandığında anlık olarak HD kapak, tam başlık, kanal adı ve ISO 8601'den milisaniyeye çevrilen gerçek video süresi döner.
-  - **Canlı Senkronizasyon (LiveKit DataChannel):** `VOXA_YT_*` mesajlaşma protokolü ile odadaki herkes aynı saniyede parçayı dinler (`PLAY`, `PAUSE`, `SEEK`, `SKIP`, `QUEUE_ADD`, `QUEUE_REMOVE`, `SYNC`).
-  - **Ortak Kuyruk & %50 Oy ile Geçme:** Katılımcılar şarkı arayıp sıraya ekleyebilir, %50 çoğunluk sağlandığında şarkı otomatik atlanır.
-  - **Genişletilmiş Mini Oynatıcı:** Alt barda thumbnail, anlık süre/seek barı, Oynat/Durdur, Sonraki Parça, Oy Ver ve **Doğrudan Ses Düzeyi Kaydırıcısı (%0 - %100)**.
-  - **Akıllı Ses Kısma (Audio Ducking):** Odada birisi konuştuğunda müziğin ses seviyesi otomatik %25'e düşer, konuşma bitince 700ms içinde yumuşakça eski seviyesine döner.
-  - **İsteğe Bağlı Video İzleme:** Çekmece panelinde "Video Açık/Kapalı" butonu ile video ekranı küçük bir pencere olarak izlenebilir veya sadece arka planda müzik olarak dinlenebilir.
-
-#### 🛠️ Detaylı Uygulama Adımları & Dosya Planı:
-- [ ] **Aşama 1: Spotify Geliştirici & OAuth 2.0 PKCE Entegrasyonu:**
-  - `src/lib/spotify.ts`: Spotify Web API istemcisi (Arama, Cihaz Yönetimi, Şarkı Bilgisi alma).
-  - `src/app/api/spotify/login/route.ts` & `/callback/route.ts`: PKCE akışıyla güvenli token alımı.
-- [ ] **Aşama 2: LiveKit DataChannel Senkronizasyon Protokolü:**
-  - `src/app/[roomName]/page.tsx` içerisine yeni mesajlaşma aksiyonları:
-    ```json
-    {
-      "type": "VOXA_SPOTIFY_ACTION",
-      "action": "PLAY" | "PAUSE" | "SEEK" | "QUEUE_ADD" | "VOTE_SKIP",
-      "track": { "id": "...", "name": "...", "artists": "...", "albumArt": "...", "durationMs": 0 },
-      "positionMs": 45000,
-      "sentAt": 1718000000000,
-      "sender": "Halil"
-    }
-    ```
-  - Drift (zaman kayması) telafi formülü: `(Date.now() - sentAt)` ağ gecikmesini hesaba katarak milisaniye sapmalarını otomatik düzeltme.
-- [ ] **Aşama 3: Müzik Çalar Konsolu UI (`src/components/SpotifyPlayer.tsx`):**
-  - Odada sahne altında veya sağ tarafta cam efektli (Glassmorphism) mini player.
-  - Dönen albüm kapağı, anlık süre ilerleme çubuğu (Seek Bar), Play/Pause/Next kontrolleri.
-  - Canlı ses spektrum/equalizer animasyonu.
-- [ ] **Aşama 4: Ortak Müzik Kuyruğu & Şarkı Arama Modalı:**
-  - Herkesin şarkı adı/sanatçı aratıp tek tıkla ortak listeye şarkı ekleyebilmesi (`QUEUE_ADD`).
-  - Şarkı Geçme Oylaması ("Vote to Skip"): Katılımcıların %50'si oy verdiğinde şarkının otomatik atlanması.
-- [ ] **Aşama 5: Akıllı Ses Yönetimi (Audio Ducking) & Bağımsız Ses Ayarı:**
-  - Her katılımcının müzik sesini konuşma seslerinden ayrı (%0 - %200) ayarlayabilmesi.
-  - **Audio Ducking:** Odada bir katılımcı konuştuğunda müziğin sesinin otomatik %20'ye inmesi, konuşma bitince yumuşakça (fade-in) eski seviyeye dönmesi.

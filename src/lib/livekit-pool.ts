@@ -11,8 +11,9 @@ export interface LiveKitAccount {
   isExhausted: boolean;
 }
 
-// In-memory kota durumu önbelleği (Serverless yaşam döngüsü boyunca)
-const inMemoryExhaustedState: Record<string, boolean> = {};
+// In-memory kota durumu önbelleği (15 dakika = 900.000 ms)
+const inMemoryExhaustedState: Record<string, number> = {};
+const EXHAUSTED_COOLDOWN_MS = 15 * 60 * 1000; // 15 dakika
 
 /**
  * Ortam değişkenlerinden LiveKit hesap havuzunu yükler.
@@ -23,60 +24,27 @@ const clean = (val?: string) => (val ? val.replace(/^["']|["']$/g, "").trim() : 
 export function getLiveKitAccounts(): LiveKitAccount[] {
   const accounts: LiveKitAccount[] = [];
 
-  // 1. Hesap (Eski Hesap - Kotası Dolu)
-  const k1 = clean(process.env.LIVEKIT_API_KEY_1 || process.env.LIVEKIT_API_KEY);
-  const s1 = clean(process.env.LIVEKIT_API_SECRET_1 || process.env.LIVEKIT_API_SECRET);
-  const u1 = clean(process.env.LIVEKIT_URL_1 || process.env.NEXT_PUBLIC_LIVEKIT_URL_1 || process.env.NEXT_PUBLIC_LIVEKIT_URL);
-  const isDead1 =
-    clean(process.env.LIVEKIT_EXHAUSTED_1) === "true" ||
-    clean(process.env.LIVEKIT_EXHAUSTED) === "true";
+  // Dinamik olarak 1'den 10'a kadar tüm tanımlı LiveKit hesaplarını yükle
+  for (let i = 1; i <= 10; i++) {
+    const k = clean(process.env[`LIVEKIT_API_KEY_${i}`] || (i === 1 ? process.env.LIVEKIT_API_KEY : undefined));
+    const s = clean(process.env[`LIVEKIT_API_SECRET_${i}`] || (i === 1 ? process.env.LIVEKIT_API_SECRET : undefined));
+    const u = clean(process.env[`LIVEKIT_URL_${i}`] || (i === 1 ? process.env.NEXT_PUBLIC_LIVEKIT_URL : undefined));
+    const isDead = clean(process.env[`LIVEKIT_EXHAUSTED_${i}`]) === "true";
 
-  if (k1 && s1 && u1) {
-    accounts.push({
-      id: "account_1",
-      name: "LiveKit API #1",
-      apiKey: k1,
-      apiSecret: s1,
-      wsUrl: u1,
-      httpUrl: u1.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
-      isExhausted: isDead1 || !!inMemoryExhaustedState["account_1"],
-    });
-  }
-
-  // 2. Hesap (Aktif)
-  const k2 = clean(process.env.LIVEKIT_API_KEY_2);
-  const s2 = clean(process.env.LIVEKIT_API_SECRET_2);
-  const u2 = clean(process.env.LIVEKIT_URL_2 || process.env.NEXT_PUBLIC_LIVEKIT_URL_2);
-  const isDead2 = clean(process.env.LIVEKIT_EXHAUSTED_2) === "true";
-
-  if (k2 && s2 && u2) {
-    accounts.push({
-      id: "account_2",
-      name: "LiveKit API #2",
-      apiKey: k2,
-      apiSecret: s2,
-      wsUrl: u2,
-      httpUrl: u2.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
-      isExhausted: isDead2 || !!inMemoryExhaustedState["account_2"],
-    });
-  }
-
-  // 3. Hesap (Aktif)
-  const k3 = clean(process.env.LIVEKIT_API_KEY_3);
-  const s3 = clean(process.env.LIVEKIT_API_SECRET_3);
-  const u3 = clean(process.env.LIVEKIT_URL_3 || process.env.NEXT_PUBLIC_LIVEKIT_URL_3);
-  const isDead3 = clean(process.env.LIVEKIT_EXHAUSTED_3) === "true";
-
-  if (k3 && s3 && u3) {
-    accounts.push({
-      id: "account_3",
-      name: "LiveKit API #3",
-      apiKey: k3,
-      apiSecret: s3,
-      wsUrl: u3,
-      httpUrl: u3.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
-      isExhausted: isDead3 || !!inMemoryExhaustedState["account_3"],
-    });
+    if (k && s && u) {
+      accounts.push({
+        id: `account_${i}`,
+        name: `LiveKit API #${i}`,
+        apiKey: k,
+        apiSecret: s,
+        wsUrl: u,
+        httpUrl: u.replace(/^wss:/, "https:").replace(/^ws:/, "http:"),
+        isExhausted:
+          isDead ||
+          (!!inMemoryExhaustedState[`account_${i}`] &&
+            Date.now() - inMemoryExhaustedState[`account_${i}`] < EXHAUSTED_COOLDOWN_MS),
+      });
+    }
   }
 
   return accounts;
@@ -102,27 +70,74 @@ export function isQuotaExceededError(err: unknown): boolean {
 }
 
 /**
- * Bir hesabı kota tükenmiş olarak işaretler (Hem bellekte hem de varsa KV'de 24 saat süreyle).
+ * Bir hesabı kota tükenmiş olarak işaretler (Hem bellekte hem de varsa KV'de 15 dakika süreyle).
  */
 export async function markAccountAsExhausted(accountId: string) {
-  inMemoryExhaustedState[accountId] = true;
-  await kvSet(`quota_exhausted:${accountId}`, "true", 86400); // 24 saat
-  console.warn(`[LiveKit Pool] ${accountId} kotası doldu olarak işaretlendi, diğer hesaba geçiliyor.`);
+  inMemoryExhaustedState[accountId] = Date.now();
+  await kvSet(`quota_exhausted:${accountId}`, "true", 900); // 15 dakika cooldown
+  console.warn(`[LiveKit Pool] ${accountId} kotası doldu olarak işaretlendi (15 dk cooldown), diğer hesaba geçiliyor.`);
+}
+
+// In-memory 45 saniyelik sağlık kontrolü önbelleği
+const healthCheckCache: Record<string, { healthy: boolean; checkedAt: number }> = {};
+
+/**
+ * LiveKit Cloud'a doğrudan `/rtc/v1/validate` isteği atarak bağlantı dakikası (429) limitini sorgular.
+ */
+export async function probeAccountHealth(account: LiveKitAccount): Promise<boolean> {
+  const cached = healthCheckCache[account.id];
+  if (cached && Date.now() - cached.checkedAt < 45000) {
+    return cached.healthy;
+  }
+
+  try {
+    const at = new AccessToken(account.apiKey, account.apiSecret, {
+      identity: "health-probe",
+      ttl: "5m",
+    });
+    at.addGrant({ roomJoin: true, room: "health-probe" });
+    const token = await at.toJwt();
+    const validateUrl = `${account.httpUrl}/rtc/v1/validate?access_token=${token}`;
+
+    const res = await fetch(validateUrl, { signal: AbortSignal.timeout(3500) });
+    if (res.status === 429) {
+      console.warn(`[LiveKit Pool] ${account.id} (${account.name}) 429 Connection limit exceeded.`);
+      await markAccountAsExhausted(account.id);
+      healthCheckCache[account.id] = { healthy: false, checkedAt: Date.now() };
+      return false;
+    }
+
+    healthCheckCache[account.id] = { healthy: true, checkedAt: Date.now() };
+    return true;
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      await markAccountAsExhausted(account.id);
+      healthCheckCache[account.id] = { healthy: false, checkedAt: Date.now() };
+      return false;
+    }
+    return true;
+  }
 }
 
 /**
- * Bir hesabın anlık durumunu (KV ve bellek kontrolüyle) doğrular.
+ * Bir hesabın anlık durumunu (KV, bellek ve canlı 429 probe ile) doğrular.
  */
 async function isAccountHealthy(account: LiveKitAccount): Promise<boolean> {
-  if (account.isExhausted || inMemoryExhaustedState[account.id]) {
+  const isMemoryExhausted =
+    account.isExhausted ||
+    (inMemoryExhaustedState[account.id] &&
+      Date.now() - inMemoryExhaustedState[account.id] < EXHAUSTED_COOLDOWN_MS);
+
+  if (isMemoryExhausted) {
     return false;
   }
   const kvState = await kvGet(`quota_exhausted:${account.id}`);
   if (kvState === "true") {
-    inMemoryExhaustedState[account.id] = true;
+    inMemoryExhaustedState[account.id] = Date.now();
     return false;
   }
-  return true;
+  const isHealthy = await probeAccountHealth(account);
+  return isHealthy;
 }
 
 /**
@@ -164,6 +179,9 @@ export async function getAssignedAccountForRoom(roomName: string): Promise<{
         account: cachedAcc,
         roomService: new RoomServiceClient(cachedAcc.httpUrl, cachedAcc.apiKey, cachedAcc.apiSecret),
       };
+    } else {
+      // Önbellekteki hesap sağlıksız veya kotası dolmuş, odanın eski kaydını sil!
+      await kvDel(`room_assigned:${cleanRoom}`);
     }
   }
 

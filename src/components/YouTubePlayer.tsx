@@ -72,9 +72,54 @@ export function YouTubePlayer({
     voteSkips: [],
   });
 
-  // Kullanıcı Ses ve Ducking Ayarları
-  const [volume, setVolume] = useState<number>(80);
-  const [isMuted, setIsMuted] = useState<boolean>(false);
+  // Bağımsız Kullanıcı Yerel Ses Ayarları (Her kullanıcının sesi kendi cihazında saklanır ve bağımsızdır)
+  const [volume, setVolume] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("voxa_yt_volume");
+      if (saved !== null) {
+        const n = parseInt(saved, 10);
+        if (!isNaN(n) && n >= 0 && n <= 100) return n;
+      }
+    }
+    return 70; // Dengeli varsayılan ses
+  });
+
+  const [isMuted, setIsMuted] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("voxa_yt_muted") === "true";
+    }
+    return false;
+  });
+
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+
+  const handleVolumeChange = (newVol: number) => {
+    setVolume(newVol);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("voxa_yt_volume", String(newVol));
+    }
+    if (isMuted) {
+      setIsMuted(false);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("voxa_yt_muted", "false");
+      }
+    }
+  };
+
+  const toggleMute = () => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("voxa_yt_muted", String(next));
+      }
+      return next;
+    });
+  };
+
   const [audioDuckingEnabled, setAudioDuckingEnabled] = useState<boolean>(() => {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem("voxa_audio_ducking");
@@ -82,8 +127,14 @@ export function YouTubePlayer({
     }
     return false;
   });
+  const audioDuckingEnabledRef = useRef(audioDuckingEnabled);
+  audioDuckingEnabledRef.current = audioDuckingEnabled;
+
   const [duckingFactor] = useState<number>(0.25);
   const [isDuckingActive, setIsDuckingActive] = useState<boolean>(false);
+  const isDuckingActiveRef = useRef(isDuckingActive);
+  isDuckingActiveRef.current = isDuckingActive;
+
   const [showVideoPreview, setShowVideoPreview] = useState<boolean>(false);
 
   const toggleAudioDucking = () => {
@@ -99,13 +150,59 @@ export function YouTubePlayer({
   // Arama & Sekme Yönetimi
   const [activeTab, setActiveTab] = useState<"search" | "queue" | "video">("search");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<YouTubeTrack[]>(DEFAULT_YOUTUBE_TRACKS);
   const [isSearching, setIsSearching] = useState<boolean>(false);
+
+  // Arama girdisini 350ms debounce et (Her harfte sunucuya istek atıp kotayı tüketmeyi ve yarış durumlarını engeller)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Debounced sorgu değiştiğinde arama yap (İptal bayrağı ile eski sorguların sonuçları ezmesini engeller)
+  useEffect(() => {
+    let isCancelled = false;
+    const query = debouncedQuery.trim();
+
+    if (!query) {
+      setSearchResults(DEFAULT_YOUTUBE_TRACKS);
+      setIsSearching(false);
+      return;
+    }
+
+    setIsSearching(true);
+    searchYouTubeVideos(query)
+      .then((results) => {
+        if (!isCancelled) {
+          setSearchResults(results);
+        }
+      })
+      .catch((err) => {
+        console.warn("Arama hatası:", err);
+        if (!isCancelled) {
+          setSearchResults(DEFAULT_YOUTUBE_TRACKS);
+        }
+      })
+      .finally(() => {
+        if (!isCancelled) {
+          setIsSearching(false);
+        }
+      });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [debouncedQuery]);
 
   // YouTube IFrame Player Örneği
   const ytPlayerRef = useRef<any>(null);
   const [isYTReady, setIsYTReady] = useState<boolean>(false);
   const playerContainerId = "voxa-youtube-iframe-player";
+  const loadedVideoIdRef = useRef<string | null>(null);
+  const heartbeatCounterRef = useRef<number>(0);
 
   // State ref (Event dinleyicilerinde taze state'e erişmek için)
   const stateRef = useRef<YouTubePlaybackState>(playbackState);
@@ -267,18 +364,23 @@ export function YouTubePlayer({
     }
   }, [participants, audioDuckingEnabled]);
 
-  // 3. YouTube Player Ses Düzeyi ve Ducking Ayarı
+  // 3. YouTube Player Ses Düzeyi ve Ducking Ayarı (Kullanıcıya özel bağımsız ses)
   useEffect(() => {
     if (!ytPlayerRef.current || !isYTReady) return;
     try {
       const effectiveVol = isMuted
         ? 0
-        : isDuckingActive
+        : isDuckingActive && audioDuckingEnabled
         ? Math.round(volume * duckingFactor)
         : volume;
       ytPlayerRef.current.setVolume(effectiveVol);
+      if (isMuted || effectiveVol === 0) {
+        ytPlayerRef.current.mute();
+      } else {
+        ytPlayerRef.current.unMute();
+      }
     } catch {}
-  }, [volume, isMuted, isDuckingActive, duckingFactor, isYTReady]);
+  }, [volume, isMuted, isDuckingActive, audioDuckingEnabled, duckingFactor, isYTReady]);
 
   // 4. LiveKit DataChannel Mesaj Yayınlama
   const broadcastSync = useCallback(
@@ -307,38 +409,77 @@ export function YouTubePlayer({
     [room, currentUser]
   );
 
-  // 5. Oynatma Yardımcısı (Yerel YouTube IFrame Kontrolü)
+  // 5. Oynatma Yardımcısı (Yerel YouTube IFrame Kontrolü - Senkronize & Kesintisiz)
   const applyLocalPlay = useCallback(
     (track: YouTubeTrack | null, posMs = 0) => {
       if (!track || !ytPlayerRef.current || !isYTReady) return;
 
       try {
         const player = ytPlayerRef.current;
-        const currentVideoUrl = player.getVideoUrl ? player.getVideoUrl() : "";
+        const targetSec = Math.max(0, posMs / 1000);
 
-        // Eğer farklı video ise veya henüz yüklenmediyse
-        if (!currentVideoUrl.includes(track.id)) {
+        // Eğer farklı video ise veya henüz hiç yüklenmediyse yükle
+        if (loadedVideoIdRef.current !== track.id) {
+          loadedVideoIdRef.current = track.id;
           player.loadVideoById({
             videoId: track.id,
-            startSeconds: Math.floor(posMs / 1000),
+            startSeconds: Math.floor(targetSec),
           });
         } else {
-          player.seekTo(posMs / 1000, true);
+          // Aynı video devam ediyorsa baştan yükleme, anlık süreyi kontrol et
+          let currentSec = 0;
+          if (typeof player.getCurrentTime === "function") {
+            try {
+              currentSec = player.getCurrentTime() || 0;
+            } catch {}
+          }
+
+          // Yalnızca 1.2 saniyeden fazla sapma varsa seek yap, yoksa videoyu tekletmeden doğrudan oynat
+          if (Math.abs(currentSec - targetSec) > 1.2) {
+            player.seekTo(targetSec, true);
+          }
           player.playVideo();
+        }
+
+        // Kişisel bağımsız ses seviyesini hemen oynatıcıya uygula
+        const effVol = isMutedRef.current
+          ? 0
+          : isDuckingActiveRef.current && audioDuckingEnabledRef.current
+          ? Math.round(volumeRef.current * duckingFactor)
+          : volumeRef.current;
+        player.setVolume(effVol);
+        if (isMutedRef.current || effVol === 0) {
+          player.mute();
+        } else {
+          player.unMute();
         }
       } catch (err) {
         console.warn("applyLocalPlay hatası:", err);
       }
     },
-    [isYTReady]
+    [isYTReady, duckingFactor]
   );
 
-  const applyLocalPause = useCallback(() => {
-    if (!ytPlayerRef.current || !isYTReady) return;
-    try {
-      ytPlayerRef.current.pauseVideo();
-    } catch {}
-  }, [isYTReady]);
+  const applyLocalPause = useCallback(
+    (posMs?: number) => {
+      if (!ytPlayerRef.current || !isYTReady) return;
+      try {
+        const player = ytPlayerRef.current;
+        player.pauseVideo();
+        if (typeof posMs === "number" && posMs >= 0) {
+          const targetSec = posMs / 1000;
+          let currentSec = 0;
+          if (typeof player.getCurrentTime === "function") {
+            currentSec = player.getCurrentTime() || 0;
+          }
+          if (Math.abs(currentSec - targetSec) > 0.8) {
+            player.seekTo(targetSec, true);
+          }
+        }
+      } catch {}
+    },
+    [isYTReady]
+  );
 
   const applyLocalSeek = useCallback(
     (posMs: number) => {
@@ -381,13 +522,14 @@ export function YouTubePlayer({
           }
 
           case "VOXA_YT_PAUSE": {
+            const pausePos = msg.positionMs ?? stateRef.current.positionMs;
             setPlaybackState((prev) => ({
               ...prev,
               isPlaying: false,
-              positionMs: msg.positionMs ?? prev.positionMs,
+              positionMs: pausePos,
               lastUpdated: Date.now(),
             }));
-            applyLocalPause();
+            applyLocalPause(pausePos);
             break;
           }
 
@@ -399,6 +541,22 @@ export function YouTubePlayer({
               lastUpdated: Date.now(),
             }));
             applyLocalSeek(targetPos);
+            break;
+          }
+
+          case "VOXA_YT_HEARTBEAT": {
+            if (!stateRef.current.isPlaying) return;
+            const targetPos = (msg.positionMs || 0) + networkDelayMs;
+            let currentPos = stateRef.current.positionMs;
+            if (ytPlayerRef.current && typeof ytPlayerRef.current.getCurrentTime === "function") {
+              try {
+                currentPos = Math.floor(ytPlayerRef.current.getCurrentTime() * 1000);
+              } catch {}
+            }
+            // Eğer gecikme veya sapma 1.8 saniyeden fazlaysa sessizce hizala
+            if (Math.abs(currentPos - targetPos) > 1800) {
+              applyLocalSeek(targetPos);
+            }
             break;
           }
 

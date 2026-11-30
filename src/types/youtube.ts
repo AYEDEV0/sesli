@@ -31,7 +31,8 @@ export type YouTubeActionType =
   | "VOXA_YT_SKIP"
   | "VOXA_YT_VOTE_SKIP"
   | "VOXA_YT_SYNC_REQ"
-  | "VOXA_YT_SYNC_STATE";
+  | "VOXA_YT_SYNC_STATE"
+  | "VOXA_YT_HEARTBEAT";
 
 export interface YouTubeSyncMessage {
   type: YouTubeActionType;
