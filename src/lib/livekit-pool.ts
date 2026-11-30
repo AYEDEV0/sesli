@@ -26,9 +26,18 @@ export function getLiveKitAccounts(): LiveKitAccount[] {
 
   // Dinamik olarak 1'den 10'a kadar tüm tanımlı LiveKit hesaplarını yükle
   for (let i = 1; i <= 10; i++) {
-    const k = clean(process.env[`LIVEKIT_API_KEY_${i}`] || (i === 1 ? process.env.LIVEKIT_API_KEY : undefined));
-    const s = clean(process.env[`LIVEKIT_API_SECRET_${i}`] || (i === 1 ? process.env.LIVEKIT_API_SECRET : undefined));
-    const u = clean(process.env[`LIVEKIT_URL_${i}`] || (i === 1 ? process.env.NEXT_PUBLIC_LIVEKIT_URL : undefined));
+    const k = clean(
+      process.env[`LIVEKIT_API_KEY_${i}`] ||
+      (i === 1 ? (process.env.LIVEKIT_API_KEY || process.env.NEXT_PUBLIC_LIVEKIT_API_KEY) : undefined)
+    );
+    const s = clean(
+      process.env[`LIVEKIT_API_SECRET_${i}`] ||
+      (i === 1 ? (process.env.LIVEKIT_API_SECRET || process.env.LIVEKIT_SECRET) : undefined)
+    );
+    const u = clean(
+      process.env[`LIVEKIT_URL_${i}`] ||
+      (i === 1 ? (process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL) : undefined)
+    );
     const isDead = clean(process.env[`LIVEKIT_EXHAUSTED_${i}`]) === "true";
 
     if (k && s && u) {
@@ -84,9 +93,9 @@ const healthCheckCache: Record<string, { healthy: boolean; checkedAt: number }> 
 /**
  * LiveKit Cloud'a doğrudan `/rtc/v1/validate` isteği atarak bağlantı dakikası (429) limitini sorgular.
  */
-export async function probeAccountHealth(account: LiveKitAccount): Promise<boolean> {
+export async function probeAccountHealth(account: LiveKitAccount, force = false): Promise<boolean> {
   const cached = healthCheckCache[account.id];
-  if (cached && Date.now() - cached.checkedAt < 45000) {
+  if (!force && cached && Date.now() - cached.checkedAt < 45000) {
     return cached.healthy;
   }
 
@@ -106,7 +115,13 @@ export async function probeAccountHealth(account: LiveKitAccount): Promise<boole
       healthCheckCache[account.id] = { healthy: false, checkedAt: Date.now() };
       return false;
     }
+    if (res.status === 401) {
+      console.warn(`[LiveKit Pool] ${account.id} (${account.name}) 401 Invalid credentials (API Key or Secret wrong).`);
+      healthCheckCache[account.id] = { healthy: false, checkedAt: Date.now() };
+      return false;
+    }
 
+    // 200 OK veya 400 Bad Request (join_request is required) hesabın aktif ve kotası olduğunu doğrular!
     healthCheckCache[account.id] = { healthy: true, checkedAt: Date.now() };
     return true;
   } catch (err) {
@@ -120,23 +135,25 @@ export async function probeAccountHealth(account: LiveKitAccount): Promise<boole
 }
 
 /**
- * Bir hesabın anlık durumunu (KV, bellek ve canlı 429 probe ile) doğrular.
+ * Bir hesabın anlık durumunu (KV, bellek ve canlı probe ile) doğrular.
  */
-async function isAccountHealthy(account: LiveKitAccount): Promise<boolean> {
-  const isMemoryExhausted =
-    account.isExhausted ||
-    (inMemoryExhaustedState[account.id] &&
-      Date.now() - inMemoryExhaustedState[account.id] < EXHAUSTED_COOLDOWN_MS);
+async function isAccountHealthy(account: LiveKitAccount, force = false): Promise<boolean> {
+  if (!force) {
+    const isMemoryExhausted =
+      inMemoryExhaustedState[account.id] &&
+      Date.now() - inMemoryExhaustedState[account.id] < EXHAUSTED_COOLDOWN_MS;
 
-  if (isMemoryExhausted) {
-    return false;
+    if (isMemoryExhausted) {
+      return false;
+    }
+    const kvState = await kvGet(`quota_exhausted:${account.id}`);
+    if (kvState === "true") {
+      inMemoryExhaustedState[account.id] = Date.now();
+      return false;
+    }
   }
-  const kvState = await kvGet(`quota_exhausted:${account.id}`);
-  if (kvState === "true") {
-    inMemoryExhaustedState[account.id] = Date.now();
-    return false;
-  }
-  const isHealthy = await probeAccountHealth(account);
+
+  const isHealthy = await probeAccountHealth(account, force);
   return isHealthy;
 }
 
@@ -193,8 +210,22 @@ export async function getAssignedAccountForRoom(roomName: string): Promise<{
     }
   }
 
+  // 2.1 Adım: Eğer tüm hesaplar kapalı görünüyorsa (eski env/cache bayrakları yüzünden),
+  // pes etme! Tüm hesaplara force canlı probe at ve çalışanları anında dirilt!
   if (healthyAccounts.length === 0) {
-    throw new Error("Tüm LiveKit hesaplarının kotası dolmuş görünüyor. Lütfen yeni bir API anahtarı ekleyin veya hesapların yenilenmesini bekleyin.");
+    console.warn("[LiveKit Pool] Aktif hesap bulunamadı, tüm hesaplar canlı probe ile yeniden test ediliyor...");
+    for (const acc of allAccounts) {
+      if (await isAccountHealthy(acc, true)) {
+        console.log(`[LiveKit Pool] ${acc.id} (${acc.name}) canlı testten başarıyla geçti ve tekrar aktive edildi!`);
+        delete inMemoryExhaustedState[acc.id];
+        await kvDel(`quota_exhausted:${acc.id}`);
+        healthyAccounts.push(acc);
+      }
+    }
+  }
+
+  if (healthyAccounts.length === 0) {
+    throw new Error("Tüm LiveKit hesaplarının kotası dolmuş veya geçersiz görünüyor. Lütfen API anahtarlarını kontrol edin.");
   }
 
   // 3. Adım: Bu oda halihazırda bir hesapta aktif mi diye kontrol et
