@@ -153,49 +153,58 @@ export function YouTubePlayer({
   const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [searchResults, setSearchResults] = useState<YouTubeTrack[]>(DEFAULT_YOUTUBE_TRACKS);
   const [isSearching, setIsSearching] = useState<boolean>(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchRetryCount, setSearchRetryCount] = useState<number>(0);
 
-  // Arama girdisini 350ms debounce et (Her harfte sunucuya istek atıp kotayı tüketmeyi ve yarış durumlarını engeller)
+  // Arama girdisini 450ms debounce et (Her harfte istek atıp kotayı tüketmeyi engeller)
   useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
     const timer = setTimeout(() => {
-      setDebouncedQuery(searchQuery);
-    }, 350);
+      setDebouncedQuery(trimmed);
+    }, 450);
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  // Debounced sorgu değiştiğinde arama yap (İptal bayrağı ile eski sorguların sonuçları ezmesini engeller)
+  // Debounced sorgu değiştiğinde arama yap (AbortController ile eski istekleri iptal eder)
   useEffect(() => {
-    let isCancelled = false;
     const query = debouncedQuery.trim();
 
     if (!query) {
       setSearchResults(DEFAULT_YOUTUBE_TRACKS);
+      setSearchError(null);
       setIsSearching(false);
       return;
     }
 
+    const controller = new AbortController();
     setIsSearching(true);
-    searchYouTubeVideos(query)
+    setSearchError(null);
+
+    searchYouTubeVideos(query, controller.signal)
       .then((results) => {
-        if (!isCancelled) {
+        if (!controller.signal.aborted) {
           setSearchResults(results);
         }
       })
       .catch((err) => {
+        if (controller.signal.aborted || err?.name === "AbortError") return;
         console.warn("Arama hatası:", err);
-        if (!isCancelled) {
-          setSearchResults(DEFAULT_YOUTUBE_TRACKS);
-        }
+        setSearchError(err?.message || "Arama sırasında bir hata oluştu.");
       })
       .finally(() => {
-        if (!isCancelled) {
+        if (!controller.signal.aborted) {
           setIsSearching(false);
         }
       });
 
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
-  }, [debouncedQuery]);
+  }, [debouncedQuery, searchRetryCount]);
 
   // YouTube IFrame Player Örneği
   const ytPlayerRef = useRef<any>(null);
@@ -895,17 +904,12 @@ export function YouTubePlayer({
     broadcastSync("VOXA_YT_QUEUE_REMOVE", { trackId });
   };
 
-  const handleSearch = async (query: string) => {
+  const handleSearch = (query: string) => {
     setSearchQuery(query);
     if (!query.trim()) {
+      setDebouncedQuery("");
       setSearchResults(DEFAULT_YOUTUBE_TRACKS);
-      return;
-    }
-    setIsSearching(true);
-    try {
-      const results = await searchYouTubeVideos(query);
-      setSearchResults(results);
-    } finally {
+      setSearchError(null);
       setIsSearching(false);
     }
   };
@@ -1228,6 +1232,12 @@ export function YouTubePlayer({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => handleSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && searchQuery.trim()) {
+                        setDebouncedQuery(searchQuery.trim());
+                        setSearchRetryCount((c) => c + 1);
+                      }
+                    }}
                     placeholder="YouTube'da şarkı, sanatçı veya video ara..."
                     className="w-full bg-[#1e1e24] border border-white/10 rounded-2xl pl-10 pr-10 py-3 text-xs text-white placeholder-[#71717a] focus:outline-none focus:border-red-500 transition-colors"
                   />
@@ -1244,8 +1254,29 @@ export function YouTubePlayer({
                   )}
                 </div>
 
+                {searchError && (
+                  <div className="mb-3 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30 text-[11px] text-red-300 flex items-center justify-between gap-2">
+                    <span>{searchError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDebouncedQuery(searchQuery.trim());
+                        setSearchRetryCount((c) => c + 1);
+                      }}
+                      className="px-2 py-0.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Tekrar Dene
+                    </button>
+                  </div>
+                )}
+
                 {/* Arama Sonuçları Listesi */}
                 <div className="flex-1 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
+                  {searchResults.length === 0 && !isSearching && !searchError && (
+                    <div className="py-10 text-center text-xs text-[#71717a]">
+                      Sonuç bulunamadı. Farklı bir arama terimi deneyin.
+                    </div>
+                  )}
                   {searchResults.map((track) => (
                     <div
                       key={track.id}

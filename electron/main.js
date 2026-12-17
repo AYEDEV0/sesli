@@ -156,11 +156,17 @@ ipcMain.handle("select-desktop-source", async (event, sourceId) => {
           }
           pendingDesktopSourceId = null;
 
-          // Hem tam ekran hem de belirli uygulama/pencerelerde Windows loopback sesini eksiksiz aktar
-          callback({
-            video: chosenSource,
-            audio: "loopback",
-          });
+          // Hem tam ekran hem de belirli uygulama/pencerelerde istenirse Windows loopback sesini aktar
+          if (request.audioRequested) {
+            callback({
+              video: chosenSource,
+              audio: "loopback",
+            });
+          } else {
+            callback({
+              video: chosenSource,
+            });
+          }
         } else {
           callback(null);
         }

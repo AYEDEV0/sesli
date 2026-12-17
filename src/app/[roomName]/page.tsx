@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef, Suspense } from "react
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import {
   LiveKitRoom,
-  RoomAudioRenderer,
+  AudioTrack,
   VideoTrack,
   useTracks,
   useParticipants,
@@ -12,9 +12,18 @@ import {
   useRoomContext,
   useChat,
   useMediaDeviceSelect,
+  isTrackReference,
   TrackReferenceOrPlaceholder,
 } from "@livekit/components-react";
-import { Track, RoomEvent, setLogLevel, RemoteAudioTrack } from "livekit-client";
+import {
+  Track,
+  RoomEvent,
+  setLogLevel,
+  LocalVideoTrack,
+  LocalAudioTrack,
+  AudioPresets,
+  VideoCodec,
+} from "livekit-client";
 
 setLogLevel("warn");
 import {
@@ -86,39 +95,68 @@ interface RoomContentProps {
   username: string;
 }
 
-// Ekran Kalite Modları Konfigürasyonu
+// Ekran Kalite Modları Konfigürasyonu (Simulcast kapalı, yüksek bitrate)
 const SCREEN_SHARE_PRESETS = {
   "720p30": {
     label: "⚡ Performans (720p / 30 FPS)",
     width: 1280,
     height: 720,
     frameRate: 30,
-    maxBitrate: 1_500_000,
+    maxBitrate: 2_500_000,
   },
   "1080p30": {
-    label: "🎬 Standart (1080p / 30 FPS)",
+    label: "🎬 Net Metin (1080p / 30 FPS)",
     width: 1920,
     height: 1080,
     frameRate: 30,
-    maxBitrate: 3_000_000,
+    maxBitrate: 5_000_000,
   },
   "1080p60": {
-    label: "🚀 Yüksek Hız (1080p / 60 FPS)",
+    label: "🚀 Akıcı HD (1080p / 60 FPS)",
     width: 1920,
     height: 1080,
     frameRate: 60,
-    maxBitrate: 4_500_000,
+    maxBitrate: 8_500_000,
   },
   "2k60": {
-    label: "🔥 Ultra 2K Sinematik (1440p / 60 FPS)",
+    label: "🔥 Ultra 2K (1440p / 60 FPS)",
     width: 2560,
     height: 1440,
     frameRate: 60,
-    maxBitrate: 7_000_000,
+    maxBitrate: 12_500_000,
   },
-};
+  source60: {
+    label: "💎 Kaynak / 4K (Orijinal / 60 FPS)",
+    width: 3840,
+    height: 2160,
+    frameRate: 60,
+    maxBitrate: 16_000_000,
+  },
+} as const;
 
 type ScreenSharePresetKey = keyof typeof SCREEN_SHARE_PRESETS;
+
+const SCREEN_CODEC_OPTIONS: Array<{
+  id: VideoCodec;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "h264",
+    label: "H.264 (GPU Donanım)",
+    desc: "En akıcı 60 FPS oyun & video performansı",
+  },
+  {
+    id: "vp9",
+    label: "VP9 (Ultra Keskin)",
+    desc: "Yazı ve masaüstü detayları için en net görüntü",
+  },
+  {
+    id: "av1",
+    label: "AV1 (Düşük Kota)",
+    desc: "Düşük bant genişliğinde verimli sıkıştırma",
+  },
+];
 
 const getDisplayName = (p?: { name?: string; identity?: string }) => {
   if (!p) return "Misafir";
@@ -170,9 +208,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
   // Çoklu Yayın ve Yayından Ayrıl / İzle Durumları
   const [watchedTrackSid, setWatchedTrackSid] = useState<string | null>(null);
   const [isWatchingStream, setIsWatchingStream] = useState<boolean>(true);
-
-  // Ekran Sesi Doğrudan HTMLAudioElement Referansı
-  const screenShareAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const [screenShareNotice, setScreenShareNotice] = useState<string | null>(null);
 
   // Tarayıcı Ses Otomatik Oynatma Engel Takibi (Autoplay Policy)
   const [canPlayAudio, setCanPlayAudio] = useState<boolean>(true);
@@ -219,11 +255,49 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
   // Açık olan kullanıcı ses ayar popover'ı (identity)
   const [openVolumeUserId, setOpenVolumeUserId] = useState<string | null>(null);
 
-  // Ekran Paylaşımı Kalitesi ve Ekran Sesi Ayarları
-  const [screenQuality, setScreenQuality] = useState<ScreenSharePresetKey>("2k60");
-  const [screenAudioEnabled, setScreenAudioEnabled] = useState<boolean>(true);
-  const [screenAudioVolume, setScreenAudioVolume] = useState<number>(100); // 0 - 100 %
-  const [isScreenAudioMuted, setIsScreenAudioMuted] = useState<boolean>(false);
+  // Ekran Paylaşımı Kalitesi, Codec ve Bağımsız Yayın Sesi Ayarları
+  const [screenQuality, setScreenQuality] = useState<ScreenSharePresetKey>(() => {
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("voxa_screen_quality") as ScreenSharePresetKey | null;
+      if (saved && saved in SCREEN_SHARE_PRESETS) return saved;
+    }
+    return "2k60";
+  });
+  const [screenCodec, setScreenCodec] = useState<VideoCodec>(() => {
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("voxa_screen_codec");
+      if (saved === "h264" || saved === "vp9" || saved === "av1") return saved;
+    }
+    return "h264";
+  });
+  const [screenAudioEnabled, setScreenAudioEnabled] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("voxa_screen_audio");
+      if (saved === "false") return false;
+    }
+    return true;
+  });
+  // Her yayıncı için mikrofon sesinden tamamen bağımsız yayın ses seviyesi ve mute durumu
+  const [screenAudioVolumes, setScreenAudioVolumes] = useState<Record<string, number>>({});
+  const [screenAudioMutedState, setScreenAudioMutedState] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("voxa_screen_quality", screenQuality);
+    }
+  }, [screenQuality]);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("voxa_screen_codec", screenCodec);
+    }
+  }, [screenCodec]);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      localStorage.setItem("voxa_screen_audio", String(screenAudioEnabled));
+    }
+  }, [screenAudioEnabled]);
 
   // Electron Masaüstü Uygulaması Durumu
   const [isElectronApp, setIsElectronApp] = useState<boolean>(false);
@@ -638,7 +712,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     onlySubscribed: false,
   });
 
-  const micTracks = useTracks([Track.Source.Microphone], {
+  const micTracks = useTracks([Track.Source.Microphone, Track.Source.Unknown], {
     onlySubscribed: false,
   });
 
@@ -666,104 +740,40 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     if (activeScreenShare) {
       return t.participant.identity === activeScreenShare.participant.identity;
     }
-    return true;
+    return false;
   });
 
   // Odaklanan Medya İzleri (Kamera veya Ekran)
   const activeFocusTrack = selectedTrack || activeScreenShare || null;
 
-  // Ekran Sesini Doğrudan HTMLAudioElement İle Güvenli Çalma ve Ses Ayarı
+  // Remote Ekran Sesi Aboneliğini Garantiye Al
   useEffect(() => {
     const audioTrackPub = activeScreenShareAudio?.publication;
-    const audioEl = screenShareAudioElRef.current;
     const isLocal = activeScreenShareAudio?.participant?.isLocal;
+    if (isLocal || !audioTrackPub) return;
 
-    // Yayın açan kişi kendi ekran sesini tekrar duymamalı (yankı/çift ses engelleme)
-    if (isLocal) return;
-
-    // Abonelik henüz tamamlanmamışsa abone olmaya zorla
-    if (audioTrackPub && !audioTrackPub.isSubscribed && typeof (audioTrackPub as any).setSubscribed === "function") {
+    if (!audioTrackPub.isSubscribed && typeof (audioTrackPub as any).setSubscribed === "function") {
       try {
         (audioTrackPub as any).setSubscribed(true);
       } catch (err) {
         console.warn("Ekran sesi abone olma hatası:", err);
       }
     }
+  }, [activeScreenShareAudio, activeScreenShareAudio?.publication?.isSubscribed]);
 
-    const audioTrack = audioTrackPub?.track as RemoteAudioTrack | undefined;
-    if (!audioTrack || !audioEl) return;
-
-    if (!isWatchingStream) {
-      audioEl.pause();
-      try {
-        audioTrack.detach(audioEl);
-      } catch {}
-      return;
-    }
-
-    try {
-      audioTrack.attach(audioEl);
-
-      const rawVol = isScreenAudioMuted ? 0 : screenAudioVolume / 100;
-      const safeVol = Math.min(1.0, Math.max(0.0, rawVol));
-      audioEl.volume = safeVol;
-
-      if (typeof audioTrack.setVolume === "function") {
-        audioTrack.setVolume(safeVol);
-      }
-
-      if (activeAudioOutputId && typeof (audioEl as any).setSinkId === "function") {
-        (audioEl as any).setSinkId(activeAudioOutputId).catch(() => {});
-      }
-
-      if (safeVol > 0) {
-        audioEl.play().catch((err) => {
-          console.warn("Ekran sesi oynatılamadı (otomatik oynatma kısıtlaması):", err);
-        });
-      }
-    } catch (e) {
-      console.warn("Ekran sesi bağlama hatası:", e);
-    }
-
-    return () => {
-      try {
-        audioTrack.detach(audioEl);
-      } catch {}
-    };
-  }, [
-    activeScreenShareAudio,
-    activeScreenShareAudio?.publication?.track,
-    activeScreenShareAudio?.publication?.isSubscribed,
-    screenAudioVolume,
-    isScreenAudioMuted,
-    isWatchingStream,
-    activeAudioOutputId,
-  ]);
-
-  // Bireysel Kullanıcı Ses Düzeyini Güncelleme Fonksiyonu
+  // Bireysel Kullanıcı Ses Düzeyini Güncelleme Fonksiyonu (Yalnızca Mikrofon — Yayın Sesine DOKUNMAZ)
   const applyUserVolume = (identity: string, volumePercent: number, isMuted: boolean) => {
     const rawVol = isMuted ? 0 : volumePercent / 100;
     const safeVol = Math.min(1.0, Math.max(0.0, rawVol));
 
-    // 1. Mic tracks listesinden ses izini güncelle
-    const micTrackRef = micTracks.find((t) => t.participant.identity === identity);
-    if (micTrackRef?.publication?.track) {
-      try {
-        (micTrackRef.publication.track as any).setVolume(safeVol);
-      } catch (e) {
-        console.warn("Track setVolume hatası:", e);
-      }
-    }
-
-    // 2. Katılımcı nesnesi üzerindeki yayınlardan güncelle
     const participant = participants.find((p) => p.identity === identity);
     if (participant) {
       participant.audioTrackPublications.forEach((pub) => {
-        if (pub.track) {
+        if (pub.track && pub.source !== Track.Source.ScreenShareAudio) {
           try {
             (pub.track as any).setVolume(safeVol);
           } catch (e) {
-            console.warn("Participant track setVolume hatası:", e);
+            console.warn("Participant mic setVolume hatası:", e);
           }
         }
       });
@@ -777,7 +787,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     applyUserVolume(identity, clampedVol, isMuted);
   };
 
-  // Bireysel Kullanıcı Mute Geçiş Fonksiyonu
+  // Bireysel Kullanıcı Mute Geçiş Fonksiyonu (Yalnızca Mikrofon)
   const handleToggleUserMute = (identity: string) => {
     const isCurrentlyMuted = !!userMutedState[identity];
     const nextMuted = !isCurrentlyMuted;
@@ -785,6 +795,19 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
     const currentVol = userVolumes[identity] ?? 100;
     applyUserVolume(identity, currentVol, nextMuted);
+  };
+
+  // Yayın (Ekran/Pencere) Ses Düzeyini Güncelleme (Kullanıcının Mikrofonundan %100 Bağımsız)
+  const handleScreenAudioVolumeChange = (identity: string, newVolume: number) => {
+    const clampedVol = Math.min(100, Math.max(0, newVolume));
+    setScreenAudioVolumes((prev) => ({ ...prev, [identity]: clampedVol }));
+    if (screenAudioMutedState[identity]) {
+      setScreenAudioMutedState((prev) => ({ ...prev, [identity]: false }));
+    }
+  };
+
+  const handleToggleScreenAudioMute = (identity: string) => {
+    setScreenAudioMutedState((prev) => ({ ...prev, [identity]: !prev[identity] }));
   };
 
   // Oda Kilitleme / Kilit Açma
@@ -933,74 +956,138 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     }
   };
 
-  // Ekran Paylaşımı (2K / 60 FPS + AV1 Düşük Kota + Ekran Sesi Yakalama Desteği)
-  const toggleScreenShare = async () => {
+  // Ekran Paylaşımı (Simulcast kapalı, yüksek bitrate, H.264/VP9/AV1 + Pencere & Sistem Sesi)
+  const toggleScreenShare = async (includeAudioOverride?: boolean) => {
     try {
       if (isScreenShareEnabled) {
         await localParticipant.setScreenShareEnabled(false);
-      } else {
-        const preset = SCREEN_SHARE_PRESETS[screenQuality];
+        setScreenShareNotice(null);
+        return;
+      }
+
+      const preset = SCREEN_SHARE_PRESETS[screenQuality];
+      const wantAudio = includeAudioOverride ?? screenAudioEnabled;
+      setScreenShareNotice(null);
+
+      let stream: MediaStream | null = null;
+
+      if (typeof navigator !== "undefined" && navigator.mediaDevices?.getDisplayMedia) {
+        const videoConstraints: MediaTrackConstraints = {
+          width: { ideal: preset.width },
+          height: { ideal: preset.height },
+          frameRate: { ideal: preset.frameRate, max: preset.frameRate },
+        };
+
         try {
-          await localParticipant.setScreenShareEnabled(
-            true,
-            {
-              audio: screenAudioEnabled
-                ? {
-                    echoCancellation: false,
-                    noiseSuppression: false,
-                    autoGainControl: false,
-                  } as any
-                : false,
-              systemAudio: "include",
+          const displayOptions: any = {
+            video: videoConstraints,
+            audio: wantAudio,
+            systemAudio: wantAudio ? "include" : "exclude",
+            suppressLocalAudioPlayback: false,
+            selfBrowserSurface: "include",
+            surfaceSwitching: "include",
+          };
+          // Chrome/Edge tarayıcılarında Pencere (Window) seçiminde de ses seçeneği sun
+          if (!isElectronApp && wantAudio) {
+            displayOptions.windowAudio = "system";
+          }
+          stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+        } catch (err: any) {
+          // Kullanıcı ekran seçim penceresini iptal ettiyse doğrudan çık
+          if (err?.name === "NotAllowedError" || err?.name === "AbortError") {
+            return;
+          }
+          // Tarayıcı windowAudio veya ekstra displayOptions desteklemiyorsa standart ayarlarla tekrar dene
+          try {
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: videoConstraints,
+              audio: wantAudio,
+              systemAudio: wantAudio ? "include" : "exclude",
               suppressLocalAudioPlayback: false,
-              resolution: {
-                width: preset.width,
-                height: preset.height,
-                frameRate: preset.frameRate,
-              },
-              selfBrowserSurface: "include",
-              surfaceSwitching: "include",
-            },
-            {
-              videoCodec: "av1",
-              backupCodec: true,
-              videoEncoding: {
-                maxBitrate: preset.maxBitrate,
-                maxFramerate: preset.frameRate,
-              },
+            } as any);
+          } catch (fallbackErr: any) {
+            if (fallbackErr?.name === "NotAllowedError" || fallbackErr?.name === "AbortError") {
+              return;
             }
-          );
-        } catch (audioErr) {
-          if (screenAudioEnabled) {
-            console.warn("Ekran sesi ile paylaşım başarısız oldu, sessiz paylaşım deneniyor:", audioErr);
-            // Fallback: Ekran ses desteksiz tarayıcı/pencere seçimlerinde ekran paylaşımının düşmesini engelle
-            await localParticipant.setScreenShareEnabled(
-              true,
-              {
+            if (wantAudio) {
+              console.warn("Sesli ekran yakalama başarısız oldu, sessiz deneniyor:", fallbackErr);
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                video: videoConstraints,
                 audio: false,
-                systemAudio: "include",
-                suppressLocalAudioPlayback: false,
-                resolution: {
-                  width: preset.width,
-                  height: preset.height,
-                  frameRate: preset.frameRate,
-                },
-                selfBrowserSurface: "include",
-                surfaceSwitching: "include",
-              },
-              {
-                videoCodec: "av1",
-                backupCodec: true,
-                videoEncoding: {
-                  maxBitrate: preset.maxBitrate,
-                  maxFramerate: preset.frameRate,
-                },
-              }
-            );
-          } else {
-            throw audioErr;
+              });
+            } else {
+              throw fallbackErr;
+            }
           }
         }
+      }
+
+      if (!stream) {
+        throw new Error("Ekran akışı yakalanamadı.");
+      }
+
+      const videoMediaTrack = stream.getVideoTracks()[0];
+      const audioMediaTrack = stream.getAudioTracks()[0];
+
+      if (!videoMediaTrack) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error("Video izi bulunamadı.");
+      }
+
+      // Ekran içeriği için netlik/akıcılık ipucu ayarla
+      if ("contentHint" in videoMediaTrack) {
+        videoMediaTrack.contentHint = preset.frameRate >= 60 ? "motion" : "detail";
+      }
+
+      const localVideo = new LocalVideoTrack(videoMediaTrack, undefined, false);
+      localVideo.source = Track.Source.ScreenShare;
+
+      // Tarayıcının yerleşik "Paylaşımı Durdur" butonuna basılırsa tüm yayın izlerini (ses dahil) temizle
+      videoMediaTrack.addEventListener("ended", () => {
+        localParticipant.setScreenShareEnabled(false).catch(() => {});
+      });
+
+      await localParticipant.publishTrack(localVideo, {
+        source: Track.Source.ScreenShare,
+        videoCodec: screenCodec,
+        simulcast: false, // Tek katman: SFU çözünürlüğü asla aşağı düşürmez!
+        backupCodec: false,
+        degradationPreference: "maintain-resolution", // Bant genişliği dalgalansa bile çamurlaşmayı engelle
+        screenShareEncoding: {
+          maxBitrate: preset.maxBitrate,
+          maxFramerate: preset.frameRate,
+          priority: "high",
+        },
+      });
+
+      if (audioMediaTrack) {
+        // Stereo müzik/oyun sesini bozan mikrofon filtrelerini devre dışı bırak
+        await audioMediaTrack
+          .applyConstraints({
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          })
+          .catch(() => {});
+
+        const localScreenAudio = new LocalAudioTrack(audioMediaTrack, undefined, false);
+        localScreenAudio.source = Track.Source.ScreenShareAudio;
+
+        await localParticipant.publishTrack(localScreenAudio, {
+          source: Track.Source.ScreenShareAudio,
+          name: "screen-audio",
+          audioPreset: AudioPresets.musicHighQualityStereo,
+          forceStereo: true,
+          dtx: false,
+          red: false,
+        });
+      } else if (wantAudio) {
+        setScreenShareNotice(
+          isElectronApp
+            ? "Seçilen pencereden ses yakalanamadı. Ses ayarlarınızı kontrol edin."
+            : "Tarayıcı bu pencere için ses vermedi. Pencere sesi için 'Tüm Ekran + Sistem Sesi', 'Sekme' veya Voxa Masaüstü uygulamasını kullanın."
+        );
+        setTimeout(() => setScreenShareNotice(null), 9000);
       }
     } catch (err) {
       console.error("Ekran paylaşımı başlatılamadı:", err);
@@ -1305,8 +1392,10 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                     <span className="font-semibold">
                       {getDisplayName(activeFocusTrack.participant)} kullanıcısının canlı yayını
                     </span>
-                    <span className="bg-[#5865f2] text-white text-[10px] font-black px-1.5 py-0.5 rounded">
-                      AV1 • {SCREEN_SHARE_PRESETS[screenQuality].label.split(" ")[1]}
+                    <span className="bg-[#5865f2] text-white text-[10px] font-black px-1.5 py-0.5 rounded uppercase">
+                      {activeFocusTrack.participant.isLocal
+                        ? `${screenCodec} • ${SCREEN_SHARE_PRESETS[screenQuality].label.split(" ")[1]}`
+                        : "CANLI YAYIN"}
                     </span>
                     {/* Yayından Ayrıl Butonu */}
                     <button
@@ -1330,53 +1419,70 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                 )}
               </div>
 
-              {/* Herhangi bir Ekran Paylaşımı İzlenirken Daima Görünür Canlı Yayın Ses Kısma Barı */}
-              {activeFocusTrack.source === Track.Source.ScreenShare && (
-                <div className="absolute bottom-4 left-4 bg-black/85 backdrop-blur-md p-3 rounded-2xl border border-white/20 text-xs text-white flex items-center gap-3 shadow-2xl z-30">
+              {/* Ekran Sesi Yakalanamadığında Yayıncıya Bilgilendirme */}
+              {screenShareNotice && (
+                <div className="absolute top-16 left-4 right-4 sm:right-auto sm:max-w-md bg-amber-500/20 backdrop-blur-md border border-amber-400/40 text-amber-100 px-3.5 py-2.5 rounded-xl text-xs flex items-start justify-between gap-3 shadow-xl z-30">
+                  <span>{screenShareNotice}</span>
                   <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setIsScreenAudioMuted(!isScreenAudioMuted);
-                    }}
-                    className="p-2 bg-[#5865f2]/20 hover:bg-[#5865f2]/40 rounded-xl transition-colors text-[#5865f2]"
-                    title={isScreenAudioMuted ? "Yayın Sesini Aç" : "Yayın Sesini Kapat"}
+                    type="button"
+                    onClick={() => setScreenShareNotice(null)}
+                    className="text-amber-200 hover:text-white cursor-pointer shrink-0"
                   >
-                    {isScreenAudioMuted || screenAudioVolume === 0 ? (
-                      <VolumeX className="w-5 h-5 text-[#f23f43]" />
-                    ) : (
-                      <Volume2 className="w-5 h-5 text-[#23a55a]" />
-                    )}
+                    <X className="w-4 h-4" />
                   </button>
-                  <div className="flex flex-col">
-                    <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
-                      <Radio className="w-3.5 h-3.5 text-[#5865f2] animate-pulse" />
-                      Yayın Sesi
-                    </span>
-                    <span className="text-[10px] text-[#949ba4]">
-                      {activeScreenShareAudio ? "Sistem Sesi Aktif" : "Yayıncı Ses Kontrolü"}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    value={isScreenAudioMuted ? 0 : screenAudioVolume}
-                    onChange={(e) => {
-                      e.stopPropagation();
-                      const val = Number(e.target.value);
-                      setScreenAudioVolume(val);
-                      if (isScreenAudioMuted) setIsScreenAudioMuted(false);
-                      if (activeFocusTrack.participant) {
-                        handleUserVolumeChange(activeFocusTrack.participant.identity, val);
-                      }
-                    }}
-                    className="w-28 h-1.5 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-[#5865f2]"
-                  />
-                  <span className="text-[11px] w-8 font-mono text-white text-right font-bold">
-                    %{isScreenAudioMuted ? 0 : screenAudioVolume}
-                  </span>
                 </div>
               )}
+
+              {/* Herhangi bir Ekran Paylaşımı İzlenirken Daima Görünür Bağımsız Yayın Sesi Barı */}
+              {activeFocusTrack.source === Track.Source.ScreenShare && !activeFocusTrack.participant.isLocal && (() => {
+                const streamerId = activeFocusTrack.participant.identity;
+                const streamVol = screenAudioVolumes[streamerId] ?? 100;
+                const isStreamMuted = !!screenAudioMutedState[streamerId];
+                const hasStreamAudio = !!activeScreenShareAudio?.publication;
+                return (
+                  <div className="absolute bottom-4 left-4 bg-black/85 backdrop-blur-md p-3 rounded-2xl border border-white/20 text-xs text-white flex items-center gap-3 shadow-2xl z-30">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleScreenAudioMute(streamerId);
+                      }}
+                      className="p-2 bg-[#5865f2]/20 hover:bg-[#5865f2]/40 rounded-xl transition-colors text-[#5865f2] cursor-pointer"
+                      title={isStreamMuted ? "Yayın Sesini Aç (Kullanıcı mikrofonunu etkilemez)" : "Sadece Yayın Sesini Kapat"}
+                    >
+                      {isStreamMuted || streamVol === 0 ? (
+                        <VolumeX className="w-5 h-5 text-[#f23f43]" />
+                      ) : (
+                        <Volume2 className="w-5 h-5 text-[#23a55a]" />
+                      )}
+                    </button>
+                    <div className="flex flex-col">
+                      <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                        <Radio className={`w-3.5 h-3.5 ${hasStreamAudio ? "text-[#5865f2] animate-pulse" : "text-[#949ba4]"}`} />
+                        Yayın Sesi
+                      </span>
+                      <span className="text-[10px] text-[#949ba4]">
+                        {hasStreamAudio ? "Mikrofondan bağımsız" : "Bu yayında ses yok"}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="100"
+                      disabled={!hasStreamAudio}
+                      value={isStreamMuted ? 0 : streamVol}
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        handleScreenAudioVolumeChange(streamerId, Number(e.target.value));
+                      }}
+                      className="w-28 h-1.5 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-[#5865f2] disabled:opacity-40"
+                    />
+                    <span className="text-[11px] w-8 font-mono text-white text-right font-bold">
+                      %{isStreamMuted ? 0 : streamVol}
+                    </span>
+                  </div>
+                );
+              })()}
 
               {/* Top Right Action Buttons (Tam Ekran & Reset Focus) */}
               <div className="absolute top-4 right-4 flex items-center gap-2 z-20">
@@ -1455,13 +1561,56 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
             </div>
           )}
 
-          {/* Gizli Doğrudan Ekran Sesi Çalıcısı (Garanti Oynatma) */}
-          <audio
-            ref={screenShareAudioElRef}
-            playsInline
-            autoPlay
-            style={{ display: "none" }}
-          />
+          {/* Bağımsız Ses Motoru: Mikrofon Sesleri ve Yayın (Ekran) Sesleri Ayrı Ayrı Render Edilir */}
+          <div style={{ display: "none" }}>
+            {micTracks
+              .filter(
+                (t) =>
+                  isTrackReference(t) &&
+                  !t.participant.isLocal &&
+                  t.publication.isSubscribed &&
+                  t.publication.kind === Track.Kind.Audio
+              )
+              .map((t) => {
+                if (!isTrackReference(t)) return null;
+                const identity = t.participant.identity;
+                const vol = isDeafened || userMutedState[identity] ? 0 : (userVolumes[identity] ?? 100) / 100;
+                return (
+                  <AudioTrack
+                    key={t.publication.trackSid || `${identity}-mic`}
+                    trackRef={t}
+                    volume={Math.min(1, Math.max(0, vol))}
+                  />
+                );
+              })}
+
+            {isWatchingStream &&
+              screenShareAudioTracks
+                .filter((t) => {
+                  if (!isTrackReference(t) || t.participant.isLocal || !t.publication.isSubscribed) {
+                    return false;
+                  }
+                  if (activeScreenShare) {
+                    return t.participant.identity === activeScreenShare.participant.identity;
+                  }
+                  return false;
+                })
+                .map((t) => {
+                  if (!isTrackReference(t)) return null;
+                  const identity = t.participant.identity;
+                  const streamVol =
+                    isDeafened || screenAudioMutedState[identity]
+                      ? 0
+                      : (screenAudioVolumes[identity] ?? 100) / 100;
+                  return (
+                    <AudioTrack
+                      key={t.publication.trackSid || `${identity}-screen-audio`}
+                      trackRef={t}
+                      volume={Math.min(1, Math.max(0, streamVol))}
+                    />
+                  );
+                })}
+          </div>
         </div>
 
         {/* KATILIMCI GRID & SES DÜZEYİ KONTROLLERİ (Sağ Yan Panel) */}
@@ -1606,39 +1755,90 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                     </div>
                   </div>
 
-                  {/* Remote Participant Local Volume Controls (Sadece ses butonuna tıklanınca açılır) */}
-                  {!isMe && isVolumeOpen && (
-                    <div className="pt-2.5 border-t border-[#2b2d31] flex items-center gap-2 bg-[#1e1f22]/80 p-2.5 rounded-xl animate-in fade-in duration-150">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleToggleUserMute(p.identity);
-                        }}
-                        className="p-1.5 hover:bg-[#313338] rounded-lg transition-colors text-[#949ba4] hover:text-white"
-                        title={isUserMuted ? "Kullanıcının Sesini Aç" : "Kullanıcının Sesini Kapat"}
-                      >
-                        {isUserMuted || vol === 0 ? (
-                          <VolumeX className="w-4 h-4 text-[#f23f43]" />
-                        ) : (
-                          <Volume2 className="w-4 h-4 text-[#23a55a]" />
+                  {/* Remote Participant Local Volume Controls (Mikrofon ve Yayın Sesi %100 Bağımsız) */}
+                  {!isMe && isVolumeOpen && (() => {
+                    const pStreamVol = screenAudioVolumes[p.identity] ?? 100;
+                    const isPStreamMuted = !!screenAudioMutedState[p.identity];
+                    const hasPStreamAudio = screenShareAudioTracks.some(
+                      (t) => t.participant.identity === p.identity && t.publication
+                    );
+                    return (
+                      <div className="pt-2.5 border-t border-[#2b2d31] flex flex-col gap-2 bg-[#1e1f22]/80 p-2.5 rounded-xl animate-in fade-in duration-150">
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleUserMute(p.identity);
+                            }}
+                            className="p-1.5 hover:bg-[#313338] rounded-lg transition-colors text-[#949ba4] hover:text-white cursor-pointer"
+                            title={isUserMuted ? "Kullanıcının Mikrofonunu Aç" : "Kullanıcının Mikrofonunu Kapat"}
+                          >
+                            {isUserMuted || vol === 0 ? (
+                              <MicOff className="w-4 h-4 text-[#f23f43]" />
+                            ) : (
+                              <Mic className="w-4 h-4 text-[#23a55a]" />
+                            )}
+                          </button>
+                          <div className="flex-1 flex flex-col gap-1">
+                            <span className="text-[10px] font-semibold text-[#949ba4]">Mikrofon Sesi</span>
+                            <input
+                              type="range"
+                              min="0"
+                              max="100"
+                              value={isUserMuted ? 0 : vol}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                handleUserVolumeChange(p.identity, Number(e.target.value));
+                              }}
+                              className="w-full h-1.5 bg-[#313338] rounded-lg appearance-none cursor-pointer accent-[#5865f2]"
+                            />
+                          </div>
+                          <span className="text-[10px] w-8 font-mono text-[#949ba4] text-right font-bold">
+                            %{isUserMuted ? 0 : vol}
+                          </span>
+                        </div>
+
+                        {p.isScreenShareEnabled && (
+                          <div className="flex items-center gap-2 pt-2 border-t border-[#2b2d31]">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleScreenAudioMute(p.identity);
+                              }}
+                              className="p-1.5 hover:bg-[#313338] rounded-lg transition-colors text-[#949ba4] hover:text-white cursor-pointer"
+                              title={isPStreamMuted ? "Yayın Sesini Aç" : "Sadece Yayın Sesini Kapat"}
+                            >
+                              {isPStreamMuted || pStreamVol === 0 ? (
+                                <VolumeX className="w-4 h-4 text-[#f23f43]" />
+                              ) : (
+                                <Volume2 className="w-4 h-4 text-[#5865f2]" />
+                              )}
+                            </button>
+                            <div className="flex-1 flex flex-col gap-1">
+                              <span className="text-[10px] font-semibold text-[#949ba4]">
+                                Yayın Sesi {!hasPStreamAudio && "(Ses Yok)"}
+                              </span>
+                              <input
+                                type="range"
+                                min="0"
+                                max="100"
+                                disabled={!hasPStreamAudio}
+                                value={isPStreamMuted ? 0 : pStreamVol}
+                                onChange={(e) => {
+                                  e.stopPropagation();
+                                  handleScreenAudioVolumeChange(p.identity, Number(e.target.value));
+                                }}
+                                className="w-full h-1.5 bg-[#313338] rounded-lg appearance-none cursor-pointer accent-[#23a55a] disabled:opacity-40"
+                              />
+                            </div>
+                            <span className="text-[10px] w-8 font-mono text-[#949ba4] text-right font-bold">
+                              %{isPStreamMuted ? 0 : pStreamVol}
+                            </span>
+                          </div>
                         )}
-                      </button>
-                      <input
-                        type="range"
-                        min="0"
-                        max="100"
-                        value={isUserMuted ? 0 : vol}
-                        onChange={(e) => {
-                          e.stopPropagation();
-                          handleUserVolumeChange(p.identity, Number(e.target.value));
-                        }}
-                        className="flex-1 h-1.5 bg-[#313338] rounded-lg appearance-none cursor-pointer accent-[#5865f2]"
-                      />
-                      <span className="text-[10px] w-8 font-mono text-[#949ba4] text-right font-bold">
-                        %{isUserMuted ? 0 : vol}
-                      </span>
-                    </div>
-                  )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
@@ -2164,11 +2364,16 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                 </div>
               </div>
 
-              {/* 2. Ekran Paylaşımı Yayın Kalitesi Seçimi */}
+              {/* 2. Ekran Paylaşımı Yayın Kalitesi & Codec Seçimi */}
               <div className="bg-[#1e1f22] p-4 rounded-xl border border-[#313338] flex flex-col gap-3">
-                <div className="flex items-center gap-2 text-white font-bold text-sm">
-                  <Tv className="w-4 h-4 text-[#5865f2]" />
-                  <span>Ekran Paylaşımı Çözünürlük & FPS</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-white font-bold text-sm">
+                    <Tv className="w-4 h-4 text-[#5865f2]" />
+                    <span>Ekran Paylaşımı Çözünürlük & FPS</span>
+                  </div>
+                  <span className="text-[10px] text-[#23a55a] font-bold bg-[#23a55a]/10 px-2 py-0.5 rounded-full">
+                    Tek Katman • Kayıpsız Mod
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
@@ -2193,6 +2398,32 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                       </button>
                     );
                   })}
+                </div>
+
+                <div className="pt-2 border-t border-[#313338]">
+                  <span className="text-xs font-bold text-white block mb-2">
+                    Video Kodlayıcı (Codec)
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {SCREEN_CODEC_OPTIONS.map((c) => {
+                      const isSel = screenCodec === c.id;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setScreenCodec(c.id)}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${
+                            isSel
+                              ? "bg-[#5865f2]/20 border-[#5865f2] text-white"
+                              : "bg-[#313338] border-[#404249] text-[#949ba4] hover:text-white"
+                          }`}
+                        >
+                          <span className="text-xs font-bold">{c.label}</span>
+                          <span className="text-[10px] opacity-75 leading-tight">{c.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -2290,6 +2521,22 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
               </button>
             </div>
 
+            <div className="px-6 py-3 bg-[#232529] border-b border-[#313338] flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5 text-xs text-white">
+                <Volume2 className="w-4 h-4 text-[#23a55a]" />
+                <span className="font-semibold">Seçilen Pencere / Sistem Sesini Yayına Dahil Et</span>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer flex-shrink-0">
+                <input
+                  type="checkbox"
+                  checked={screenAudioEnabled}
+                  onChange={(e) => setScreenAudioEnabled(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5 bg-[#313338] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[#23a55a]"></div>
+              </label>
+            </div>
+
             <div className="p-6 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-4 flex-1">
               {desktopSources.map((src) => (
                 <div
@@ -2303,7 +2550,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                         console.warn("Kaynak seçim hatası:", e);
                       }
                     }
-                    toggleScreenShare();
+                    toggleScreenShare(screenAudioEnabled);
                   }}
                   className="bg-[#1e1f22] border border-[#313338] hover:border-[#5865f2] rounded-xl p-2.5 flex flex-col gap-2 cursor-pointer transition-all hover:scale-[1.02] group shadow"
                 >
@@ -2617,7 +2864,7 @@ function RoomContainer() {
       options={{
         publishDefaults: {
           simulcast: true,
-          videoCodec: "av1",
+          videoCodec: "h264",
           backupCodec: true,
         },
         adaptiveStream: true,
@@ -2630,7 +2877,6 @@ function RoomContainer() {
       className="h-screen w-screen"
     >
       <CustomRoomUI roomName={roomName} username={username} />
-      <RoomAudioRenderer />
     </LiveKitRoom>
   );
 }

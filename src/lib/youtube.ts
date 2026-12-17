@@ -80,32 +80,27 @@ export function formatDuration(ms: number): string {
 }
 
 // YouTube Video Arama (Sunucu API Rotalı)
-export async function searchYouTubeVideos(query: string): Promise<YouTubeTrack[]> {
+export async function searchYouTubeVideos(
+  query: string,
+  signal?: AbortSignal
+): Promise<YouTubeTrack[]> {
   const trimmed = query.trim();
   if (!trimmed) {
     return DEFAULT_YOUTUBE_TRACKS;
   }
 
-  try {
-    const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(trimmed)}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data.tracks) && data.tracks.length > 0) {
-        return data.tracks;
-      }
+  const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(trimmed)}`, {
+    signal,
+  });
+
+  if (res.ok) {
+    const data = await res.json();
+    if (Array.isArray(data.tracks)) {
+      return data.tracks;
     }
-  } catch (err) {
-    console.warn("YouTube arama hatası:", err);
   }
 
-  // Fallback: Yerel önceden tanımlanmış parçaları filtrele
-  const lower = trimmed.toLowerCase();
-  const filtered = DEFAULT_YOUTUBE_TRACKS.filter(
-    (t) =>
-      t.title.toLowerCase().includes(lower) ||
-      t.channelTitle.toLowerCase().includes(lower)
-  );
-
-  return filtered.length > 0 ? filtered : DEFAULT_YOUTUBE_TRACKS;
+  const errData = await res.json().catch(() => ({}));
+  throw new Error(errData?.error || `YouTube arama hatası (${res.status})`);
 }
 
