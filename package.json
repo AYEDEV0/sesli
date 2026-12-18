@@ -1,6 +1,6 @@
 {
   "name": "sesli-livekit-chat",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "main": "electron/main.js",
   "scripts": {
@@ -8,9 +8,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "build:loopback": "if not exist electron\\bin mkdir electron\\bin & C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /optimize+ /out:electron\\bin\\win-loopback.exe electron\\win-loopback.cs",
     "electron:dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && electron .\"",
-    "electron:build": "next build && electron-builder --publish never",
-    "electron:publish": "next build && electron-builder --publish never"
+    "electron:build": "npm run build:loopback && next build && electron-builder --publish never",
+    "electron:publish": "npm run build:loopback && next build && electron-builder --publish never"
   },
   "build": {
     "appId": "com.voxa.app",
@@ -22,11 +23,21 @@
       "releaseType": "release"
     },
     "asar": true,
+    "extraResources": [
+      {
+        "from": "electron/bin",
+        "to": "bin",
+        "filter": [
+          "*.exe"
+        ]
+      }
+    ],
     "directories": {
       "output": "dist"
     },
     "files": [
       "electron/**/*",
+      "!electron/bin/**",
       "package.json"
     ],
     "win": {

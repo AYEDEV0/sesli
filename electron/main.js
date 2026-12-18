@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, desktopCapturer, session, shell, dialog, clipboard } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const { spawn } = require("child_process");
 const { autoUpdater } = require("electron-updater");
 
 // IPC Handler: Panoya Metin Yazma (Davet Linkleri vb.)
@@ -134,10 +135,116 @@ function createWindow() {
   });
 
 let pendingDesktopSourceId = null;
+let loopbackProcess = null;
+let loopbackRemainder = Buffer.alloc(0);
+
+function getLoopbackExePath() {
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, "bin", "win-loopback.exe"),
+        path.join(__dirname, "bin", "win-loopback.exe"),
+      ]
+    : [path.join(__dirname, "bin", "win-loopback.exe")];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function stopDesktopAudioLoopback() {
+  loopbackRemainder = Buffer.alloc(0);
+  if (loopbackProcess) {
+    try {
+      loopbackProcess.kill();
+    } catch {}
+    loopbackProcess = null;
+  }
+}
 
 // IPC Handler: Kullanıcının Seçtiği Masaüstü Ekran veya Pencere Kaynağını Kaydetme
 ipcMain.handle("select-desktop-source", async (event, sourceId) => {
   pendingDesktopSourceId = sourceId;
+  return true;
+});
+
+// IPC Handler: Windows WASAPI Loopback Doğrudan Ses Yakalama (7.1 / THX Spatial / Pencere Desteği)
+ipcMain.handle("start-desktop-audio", async (event, sourceId) => {
+  stopDesktopAudioLoopback();
+
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Only supported on Windows" };
+  }
+
+  const exePath = getLoopbackExePath();
+  if (!exePath) {
+    return { ok: false, error: "win-loopback.exe bulunamadı" };
+  }
+
+  const args = ["--exclude-pid", String(process.pid)];
+  if (typeof sourceId === "string" && sourceId.startsWith("window:")) {
+    const hwnd = sourceId.split(":")[1];
+    if (hwnd && /^\d+$/.test(hwnd)) {
+      args.push("--hwnd", hwnd);
+    }
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+
+    try {
+      const child = spawn(exePath, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      loopbackProcess = child;
+
+      const sender = event.sender;
+
+      child.stdout.on("data", (chunk) => {
+        if (!sender || sender.isDestroyed()) return;
+        const combined = loopbackRemainder.length > 0 ? Buffer.concat([loopbackRemainder, chunk]) : chunk;
+        const alignedLen = combined.length - (combined.length % 8);
+        if (alignedLen > 0) {
+          const payload = Uint8Array.from(combined.subarray(0, alignedLen));
+          sender.send("desktop-audio-pcm", payload);
+          if (!settled) finish({ ok: true });
+        }
+        loopbackRemainder = alignedLen < combined.length ? Buffer.from(combined.subarray(alignedLen)) : Buffer.alloc(0);
+      });
+
+      child.stderr.on("data", (data) => {
+        const msg = data.toString();
+        if (msg.includes("[VoxaLoopback] Started")) {
+          finish({ ok: true });
+        }
+      });
+
+      child.on("error", (err) => {
+        console.error("Loopback helper hatası:", err);
+        if (loopbackProcess === child) loopbackProcess = null;
+        finish({ ok: false, error: err.message });
+      });
+
+      child.on("exit", (code) => {
+        if (loopbackProcess === child) loopbackProcess = null;
+        if (!settled) finish({ ok: false, error: `Loopback exited (${code})` });
+      });
+
+      setTimeout(() => {
+        if (!settled && loopbackProcess === child) {
+          finish({ ok: true });
+        }
+      }, 1200);
+    } catch (err) {
+      finish({ ok: false, error: err.message });
+    }
+  });
+});
+
+ipcMain.handle("stop-desktop-audio", async () => {
+  stopDesktopAudioLoopback();
   return true;
 });
 
@@ -287,7 +394,12 @@ app.whenReady().then(() => {
   setupAutoUpdater();
 });
 
+app.on("before-quit", () => {
+  stopDesktopAudioLoopback();
+});
+
 app.on("window-all-closed", () => {
+  stopDesktopAudioLoopback();
   if (process.platform !== "darwin") {
     app.quit();
   }

@@ -301,12 +301,29 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
   // Electron Masaüstü Uygulaması Durumu
   const [isElectronApp, setIsElectronApp] = useState<boolean>(false);
+  const selectedDesktopSourceIdRef = useRef<string | null>(null);
+  const desktopAudioCleanupRef = useRef<(() => void) | null>(null);
+
+  const cleanupNativeDesktopAudio = useCallback(() => {
+    if (desktopAudioCleanupRef.current) {
+      try {
+        desktopAudioCleanupRef.current();
+      } catch {}
+      desktopAudioCleanupRef.current = null;
+    }
+    if (typeof window !== "undefined" && (window as any).electronAPI?.stopDesktopAudio) {
+      (window as any).electronAPI.stopDesktopAudio().catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window !== "undefined" && (window as any).electronAPI) {
       setIsElectronApp(true);
     }
-  }, []);
+    return () => {
+      cleanupNativeDesktopAudio();
+    };
+  }, [cleanupNativeDesktopAudio]);
 
   // LiveKit Krisp AI Gürültü Engelleme Filtresi Hook'u
   const { isNoiseFilterEnabled, setNoiseFilterEnabled, isNoiseFilterPending } =
@@ -926,7 +943,9 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
   // Masaüstü Ekran Paylaşım Seçici Açma
   const handleOpenScreenSharePicker = async () => {
     if (isScreenShareEnabled) {
+      cleanupNativeDesktopAudio();
       await localParticipant.setScreenShareEnabled(false);
+      setScreenShareNotice(null);
       return;
     }
 
@@ -956,10 +975,177 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     }
   };
 
+  // Electron Doğrudan Windows WASAPI Loopback Köprüsü (THX Spatial / 7.1 / Pencere Desteği)
+  const createDesktopAudioTrackFromBridge = async (sourceId: string | null): Promise<MediaStreamTrack | null> => {
+    const api = typeof window !== "undefined" ? (window as any).electronAPI : null;
+    if (!api?.startDesktopAudio || !api?.onDesktopAudioPcm) {
+      return null;
+    }
+
+    cleanupNativeDesktopAudio();
+
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    const audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume().catch(() => {});
+    }
+
+    const dest = audioCtx.createMediaStreamDestination();
+    let unsubIpc: (() => void) | null = null;
+    let workletNode: AudioWorkletNode | null = null;
+    let scriptNode: ScriptProcessorNode | null = null;
+    let blobUrl: string | null = null;
+
+    const cleanup = () => {
+      try { unsubIpc?.(); } catch {}
+      try { workletNode?.disconnect(); } catch {}
+      try { scriptNode?.disconnect(); } catch {}
+      try { dest.disconnect(); } catch {}
+      try {
+        if (audioCtx.state !== "closed") {
+          audioCtx.close().catch(() => {});
+        }
+      } catch {}
+      if (blobUrl) {
+        try { URL.revokeObjectURL(blobUrl); } catch {}
+      }
+    };
+
+    try {
+      const workletCode = `
+        class VoxaLoopbackProcessor extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            this.cap = 48000 * 2;
+            this.buf = new Float32Array(this.cap);
+            this.r = 0;
+            this.w = 0;
+            this.len = 0;
+            this.port.onmessage = (e) => {
+              const samples = new Float32Array(e.data);
+              const n = samples.length;
+              if (this.len + n > 9600 * 2) {
+                const target = 2400 * 2;
+                const drop = Math.max(0, this.len - target);
+                const alignedDrop = drop - (drop % 2);
+                this.r = (this.r + alignedDrop) % this.cap;
+                this.len -= alignedDrop;
+              }
+              for (let i = 0; i < n; i++) {
+                this.buf[this.w] = samples[i];
+                this.w = (this.w + 1) % this.cap;
+              }
+              this.len = Math.min(this.cap, this.len + n);
+            };
+          }
+          process(_inputs, outputs) {
+            const out = outputs[0];
+            if (!out || out.length === 0) return true;
+            const left = out[0];
+            const right = out[1] || left;
+            const frames = left.length;
+            for (let i = 0; i < frames; i++) {
+              if (this.len >= 2) {
+                left[i] = this.buf[this.r];
+                right[i] = this.buf[(this.r + 1) % this.cap];
+                this.r = (this.r + 2) % this.cap;
+                this.len -= 2;
+              } else {
+                left[i] = 0;
+                right[i] = 0;
+              }
+            }
+            return true;
+          }
+        }
+        registerProcessor("voxa-loopback-processor", VoxaLoopbackProcessor);
+      `;
+      blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+      await audioCtx.audioWorklet.addModule(blobUrl);
+      workletNode = new AudioWorkletNode(audioCtx, "voxa-loopback-processor", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      workletNode.connect(dest);
+
+      unsubIpc = api.onDesktopAudioPcm((rawChunk: Uint8Array | ArrayBuffer) => {
+        if (!workletNode) return;
+        const u8 = rawChunk instanceof Uint8Array ? rawChunk : new Uint8Array(rawChunk);
+        const copy = new Uint8Array(u8.byteLength);
+        copy.set(u8);
+        workletNode.port.postMessage(copy.buffer, [copy.buffer]);
+      });
+    } catch (workletErr) {
+      console.warn("AudioWorklet yüklenemedi, ScriptProcessor fallback kullanılıyor:", workletErr);
+      const cap = 48000 * 2;
+      const ring = new Float32Array(cap);
+      let r = 0;
+      let w = 0;
+      let len = 0;
+
+      scriptNode = audioCtx.createScriptProcessor(1024, 0, 2);
+      scriptNode.onaudioprocess = (ev) => {
+        const left = ev.outputBuffer.getChannelData(0);
+        const right = ev.outputBuffer.getChannelData(1);
+        for (let i = 0; i < left.length; i++) {
+          if (len >= 2) {
+            left[i] = ring[r];
+            right[i] = ring[(r + 1) % cap];
+            r = (r + 2) % cap;
+            len -= 2;
+          } else {
+            left[i] = 0;
+            right[i] = 0;
+          }
+        }
+      };
+      scriptNode.connect(dest);
+
+      unsubIpc = api.onDesktopAudioPcm((rawChunk: Uint8Array | ArrayBuffer) => {
+        const u8 = rawChunk instanceof Uint8Array ? rawChunk : new Uint8Array(rawChunk);
+        const alignedBytes = u8.byteLength - (u8.byteLength % 8);
+        if (alignedBytes <= 0) return;
+        const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + alignedBytes);
+        const samples = new Float32Array(copy);
+        if (len + samples.length > 9600 * 2) {
+          const drop = Math.max(0, len - 2400 * 2);
+          const alignedDrop = drop - (drop % 2);
+          r = (r + alignedDrop) % cap;
+          len -= alignedDrop;
+        }
+        for (let i = 0; i < samples.length; i++) {
+          ring[w] = samples[i];
+          w = (w + 1) % cap;
+        }
+        len = Math.min(cap, len + samples.length);
+      });
+    }
+
+    const startRes = await api.startDesktopAudio(sourceId);
+    if (!startRes?.ok) {
+      cleanup();
+      return null;
+    }
+
+    const track = dest.stream.getAudioTracks()[0] || null;
+    if (!track) {
+      cleanup();
+      api.stopDesktopAudio?.().catch(() => {});
+      return null;
+    }
+
+    desktopAudioCleanupRef.current = cleanup;
+    return track;
+  };
+
   // Ekran Paylaşımı (Simulcast kapalı, yüksek bitrate, H.264/VP9/AV1 + Pencere & Sistem Sesi)
   const toggleScreenShare = async (includeAudioOverride?: boolean) => {
     try {
       if (isScreenShareEnabled) {
+        cleanupNativeDesktopAudio();
         await localParticipant.setScreenShareEnabled(false);
         setScreenShareNotice(null);
         return;
@@ -1010,7 +1196,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
               return;
             }
             if (wantAudio) {
-              console.warn("Sesli ekran yakalama başarısız oldu, sessiz deneniyor:", fallbackErr);
+              console.warn("Tarayıcı/Chromium sesli yakalama başarısız oldu, video+native ses köprüsü deneniyor:", fallbackErr);
               stream = await navigator.mediaDevices.getDisplayMedia({
                 video: videoConstraints,
                 audio: false,
@@ -1027,11 +1213,20 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
       }
 
       const videoMediaTrack = stream.getVideoTracks()[0];
-      const audioMediaTrack = stream.getAudioTracks()[0];
+      let audioMediaTrack: MediaStreamTrack | undefined = stream.getAudioTracks()[0];
 
       if (!videoMediaTrack) {
         stream.getTracks().forEach((t) => t.stop());
         throw new Error("Video izi bulunamadı.");
+      }
+
+      // Chromium loopback THX Spatial / 7.1 gibi çok kanallı cihazlarda başarısız olduysa
+      // Electron Windows WASAPI Loopback köprüsünü otomatik devreye al
+      if (!audioMediaTrack && wantAudio && isElectronApp) {
+        const bridgedTrack = await createDesktopAudioTrackFromBridge(selectedDesktopSourceIdRef.current);
+        if (bridgedTrack) {
+          audioMediaTrack = bridgedTrack;
+        }
       }
 
       // Ekran içeriği için netlik/akıcılık ipucu ayarla
@@ -1044,6 +1239,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
       // Tarayıcının yerleşik "Paylaşımı Durdur" butonuna basılırsa tüm yayın izlerini (ses dahil) temizle
       videoMediaTrack.addEventListener("ended", () => {
+        cleanupNativeDesktopAudio();
         localParticipant.setScreenShareEnabled(false).catch(() => {});
       });
 
@@ -1082,14 +1278,18 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
           red: false,
         });
       } else if (wantAudio) {
+        const hasNativeBridge = !!(typeof window !== "undefined" && (window as any).electronAPI?.startDesktopAudio);
         setScreenShareNotice(
           isElectronApp
-            ? "Seçilen pencereden ses yakalanamadı. Ses ayarlarınızı kontrol edin."
+            ? hasNativeBridge
+              ? "Seçilen pencereden ses yakalanamadı. Ses ayarlarınızı kontrol edin."
+              : "Masaüstü ses yakalama başarısız oldu (7.1/THX Spatial aktifse Stereo seçin veya Voxa Masaüstü v1.0.5'e güncelleyin)."
             : "Tarayıcı bu pencere için ses vermedi. Pencere sesi için 'Tüm Ekran + Sistem Sesi', 'Sekme' veya Voxa Masaüstü uygulamasını kullanın."
         );
         setTimeout(() => setScreenShareNotice(null), 9000);
       }
     } catch (err) {
+      cleanupNativeDesktopAudio();
       console.error("Ekran paylaşımı başlatılamadı:", err);
     }
   };
@@ -2462,7 +2662,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                     <div className="flex items-center gap-2">
                       <span className="text-sm font-bold text-white">Voxa Masaüstü Uygulaması</span>
                       <span className="bg-[#23a55a]/20 text-[#23a55a] text-[10px] font-extrabold px-2 py-0.5 rounded-full border border-[#23a55a]/30">
-                        v1.0.4 (Son Sürüm)
+                        v1.0.5 (Son Sürüm)
                       </span>
                     </div>
                     <p className="text-xs text-[#949ba4] mt-1 leading-relaxed">
@@ -2543,6 +2743,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
                   key={src.id}
                   onClick={async () => {
                     setDesktopPickerOpen(false);
+                    selectedDesktopSourceIdRef.current = src.id;
                     if ((window as any).electronAPI?.selectDesktopSource) {
                       try {
                         await (window as any).electronAPI.selectDesktopSource(src.id);
