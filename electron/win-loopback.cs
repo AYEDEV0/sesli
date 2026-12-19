@@ -161,7 +161,10 @@ namespace VoxaLoopback
             public IntPtr pBlobData;
         }
 
-        class ActivationHandler : IActivateAudioInterfaceCompletionHandler
+        [ComImport, Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAgileObject { }
+
+        class ActivationHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
         {
             public readonly ManualResetEvent Done = new ManualResetEvent(false);
             public int HResult = -1;
@@ -475,10 +478,13 @@ namespace VoxaLoopback
                 var handler = new ActivationHandler();
                 object op;
                 int hr = ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient, pvPtr, handler, out op);
-                if (hr != 0) return false;
+                if (hr != 0) { Console.Error.WriteLine("[VoxaLoopback] ActivateAudioInterfaceAsync failed: 0x" + hr.ToString("X8")); return false; }
 
-                if (!handler.Done.WaitOne(1500) || handler.HResult != 0 || handler.Client == null)
+                if (!handler.Done.WaitOne(3000) || handler.HResult != 0 || handler.Client == null)
+                {
+                    Console.Error.WriteLine("[VoxaLoopback] Process loopback activation failed: hr=0x" + handler.HResult.ToString("X8") + " client=" + (handler.Client != null));
                     return false;
+                }
 
                 client = (IAudioClient)handler.Client;
 
@@ -499,6 +505,7 @@ namespace VoxaLoopback
                 int hrInit = client.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, formatPtr, IntPtr.Zero);
                 if (hrInit != 0)
                 {
+                    Console.Error.WriteLine("[VoxaLoopback] Process loopback Initialize failed: 0x" + hrInit.ToString("X8"));
                     Marshal.FreeHGlobal(formatPtr);
                     formatPtr = IntPtr.Zero;
                     client = null;
