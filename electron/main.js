@@ -314,6 +314,12 @@ function setupAutoUpdater() {
   if (!app.isPackaged) return;
 
   autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  // Uygulama açık kaldığı sürece her 30 dakikada bir yeni sürüm kontrol et
+  setInterval(() => {
+    autoUpdater.checkForUpdates().catch(() => {});
+  }, 30 * 60 * 1000);
 
   autoUpdater.on("update-available", () => {
     if (mainWindow) {
