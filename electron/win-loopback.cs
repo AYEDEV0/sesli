@@ -88,6 +88,44 @@ namespace VoxaLoopback
         [DllImport("user32.dll")]
         static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        static uint ResolveWindowAudioPid(IntPtr hWnd)
+        {
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0) return 0;
+
+            try
+            {
+                using (var proc = Process.GetProcessById((int)pid))
+                {
+                    if (string.Equals(proc.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                    {
+                        uint childPid = 0;
+                        EnumChildWindows(hWnd, (child, _) =>
+                        {
+                            uint cPid = 0;
+                            GetWindowThreadProcessId(child, out cPid);
+                            if (cPid != 0 && cPid != pid)
+                            {
+                                childPid = cPid;
+                                return false;
+                            }
+                            return true;
+                        }, IntPtr.Zero);
+                        if (childPid != 0) return childPid;
+                    }
+                }
+            }
+            catch { }
+
+            return pid;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct WAVEFORMATEX
         {
@@ -151,8 +189,7 @@ namespace VoxaLoopback
                     long hwndVal;
                     if (long.TryParse(args[++i], out hwndVal) && hwndVal != 0)
                     {
-                        uint pid;
-                        GetWindowThreadProcessId(new IntPtr(hwndVal), out pid);
+                        uint pid = ResolveWindowAudioPid(new IntPtr(hwndVal));
                         if (pid != 0) targetPid = pid;
                     }
                 }

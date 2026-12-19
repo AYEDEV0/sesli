@@ -993,15 +993,31 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
     }
 
     const dest = audioCtx.createMediaStreamDestination();
+    // Chromium'un arka planda veya ScriptProcessor modunda ses işleme döngüsünü durdurmaması için sessiz sink
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    silentGain.connect(audioCtx.destination);
+
+    let disposed = false;
+    const handleStateChange = () => {
+      if (!disposed && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    };
+    audioCtx.addEventListener("statechange", handleStateChange);
+
     let unsubIpc: (() => void) | null = null;
     let workletNode: AudioWorkletNode | null = null;
     let scriptNode: ScriptProcessorNode | null = null;
     let blobUrl: string | null = null;
 
     const cleanup = () => {
+      disposed = true;
+      try { audioCtx.removeEventListener("statechange", handleStateChange); } catch {}
       try { unsubIpc?.(); } catch {}
       try { workletNode?.disconnect(); } catch {}
       try { scriptNode?.disconnect(); } catch {}
+      try { silentGain.disconnect(); } catch {}
       try { dest.disconnect(); } catch {}
       try {
         if (audioCtx.state !== "closed") {
@@ -1070,6 +1086,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
         outputChannelCount: [2],
       });
       workletNode.connect(dest);
+      workletNode.connect(silentGain);
 
       unsubIpc = api.onDesktopAudioPcm((rawChunk: Uint8Array | ArrayBuffer) => {
         if (!workletNode) return;
@@ -1103,6 +1120,7 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
         }
       };
       scriptNode.connect(dest);
+      scriptNode.connect(silentGain);
 
       unsubIpc = api.onDesktopAudioPcm((rawChunk: Uint8Array | ArrayBuffer) => {
         const u8 = rawChunk instanceof Uint8Array ? rawChunk : new Uint8Array(rawChunk);
@@ -1153,9 +1171,12 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
 
       const preset = SCREEN_SHARE_PRESETS[screenQuality];
       const wantAudio = includeAudioOverride ?? screenAudioEnabled;
+      const isElectron = isElectronApp || !!(typeof window !== "undefined" && (window as any).electronAPI?.isElectron);
+      const hasNativeAudioBridge = isElectron && !!(typeof window !== "undefined" && (window as any).electronAPI?.startDesktopAudio);
       setScreenShareNotice(null);
 
       let stream: MediaStream | null = null;
+      let preCapturedAudioTrack: MediaStreamTrack | null = null;
 
       if (typeof navigator !== "undefined" && navigator.mediaDevices?.getDisplayMedia) {
         const videoConstraints: MediaTrackConstraints = {
@@ -1164,44 +1185,61 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
           frameRate: { ideal: preset.frameRate, max: preset.frameRate },
         };
 
+        // Electron masaüstü uygulamasında önce yerel WASAPI Loopback köprüsünü başlat:
+        // Böylece Chromium'un sorunlu/sessiz loopback'i devreye girmez ve tüm ses kartlarında (7.1 / THX / Stereo) çalışır.
+        if (wantAudio && hasNativeAudioBridge) {
+          preCapturedAudioTrack = await createDesktopAudioTrackFromBridge(selectedDesktopSourceIdRef.current);
+        }
+
+        const requestBrowserAudio = wantAudio && !preCapturedAudioTrack;
+
         try {
           const displayOptions: any = {
             video: videoConstraints,
-            audio: wantAudio,
-            systemAudio: wantAudio ? "include" : "exclude",
+            audio: requestBrowserAudio
+              ? isElectron
+                ? true
+                : {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                  }
+              : false,
+            systemAudio: requestBrowserAudio ? "include" : "exclude",
             suppressLocalAudioPlayback: false,
             selfBrowserSurface: "include",
             surfaceSwitching: "include",
           };
           // Chrome/Edge tarayıcılarında Pencere (Window) seçiminde de ses seçeneği sun
-          if (!isElectronApp && wantAudio) {
+          if (!isElectron && requestBrowserAudio) {
             displayOptions.windowAudio = "system";
           }
           stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
         } catch (err: any) {
-          // Kullanıcı ekran seçim penceresini iptal ettiyse doğrudan çık
+          // Kullanıcı ekran seçim penceresini iptal ettiyse temizle ve çık
           if (err?.name === "NotAllowedError" || err?.name === "AbortError") {
+            cleanupNativeDesktopAudio();
             return;
           }
-          // Tarayıcı windowAudio veya ekstra displayOptions desteklemiyorsa standart ayarlarla tekrar dene
+          // Tarayıcı windowAudio / systemAudio / audio constraints desteklemiyorsa standart ayarlarla tekrar dene
           try {
             stream = await navigator.mediaDevices.getDisplayMedia({
               video: videoConstraints,
-              audio: wantAudio,
-              systemAudio: wantAudio ? "include" : "exclude",
-              suppressLocalAudioPlayback: false,
-            } as any);
+              audio: requestBrowserAudio,
+            });
           } catch (fallbackErr: any) {
             if (fallbackErr?.name === "NotAllowedError" || fallbackErr?.name === "AbortError") {
+              cleanupNativeDesktopAudio();
               return;
             }
-            if (wantAudio) {
-              console.warn("Tarayıcı/Chromium sesli yakalama başarısız oldu, video+native ses köprüsü deneniyor:", fallbackErr);
+            if (requestBrowserAudio) {
+              console.warn("Tarayıcı/Chromium sesli yakalama başarısız oldu, sessiz video yakalanıyor:", fallbackErr);
               stream = await navigator.mediaDevices.getDisplayMedia({
                 video: videoConstraints,
                 audio: false,
               });
             } else {
+              cleanupNativeDesktopAudio();
               throw fallbackErr;
             }
           }
@@ -1209,20 +1247,21 @@ function CustomRoomUI({ roomName, username }: RoomContentProps) {
       }
 
       if (!stream) {
+        cleanupNativeDesktopAudio();
         throw new Error("Ekran akışı yakalanamadı.");
       }
 
       const videoMediaTrack = stream.getVideoTracks()[0];
-      let audioMediaTrack: MediaStreamTrack | undefined = stream.getAudioTracks()[0];
+      let audioMediaTrack: MediaStreamTrack | undefined = preCapturedAudioTrack || stream.getAudioTracks()[0];
 
       if (!videoMediaTrack) {
         stream.getTracks().forEach((t) => t.stop());
+        cleanupNativeDesktopAudio();
         throw new Error("Video izi bulunamadı.");
       }
 
-      // Chromium loopback THX Spatial / 7.1 gibi çok kanallı cihazlarda başarısız olduysa
-      // Electron Windows WASAPI Loopback köprüsünü otomatik devreye al
-      if (!audioMediaTrack && wantAudio && isElectronApp) {
+      // Eğer önceden köprü kurulmadıysa ve tarayıcı ses izi vermediyse son bir kez köprüyü dene
+      if (!audioMediaTrack && wantAudio && hasNativeAudioBridge) {
         const bridgedTrack = await createDesktopAudioTrackFromBridge(selectedDesktopSourceIdRef.current);
         if (bridgedTrack) {
           audioMediaTrack = bridgedTrack;
