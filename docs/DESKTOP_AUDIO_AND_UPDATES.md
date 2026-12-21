@@ -34,6 +34,7 @@ npm run build:loopback
 `csc.exe` ile `electron/bin/win-loopback.exe` üretir (`.cs` değişirse mutlaka tekrar derle ve `.exe`'yi commit'le). Paketlemede `extraResources` ile `resources/bin/` altına kopyalanır; `main.js` hem paketli hem geliştirme yolunu dener.
 
 ### Sorun giderme
+- **THX Spatial / sanal 7.1 cihazlarda cihaz loopback'i tamamen sessizdir** (ölçüldü: ton çalarken peak=0). Bu cihazlarda ses ancak `ProcessLoopback` ile gelir; o yüzden `IAgileObject` düzeltmesi olmayan sürümler (≤1.0.5) sessiz yayın yapar.
 - Ses yoksa: `.\electron\bin\win-loopback.exe --pid <PID> --test` çalıştır. Çıktıda `processLoopback=True` görünmeli. `False` ise stderr'deki hata koduna bak.
 - Notice mesajı "ses yakalanamadı" çıkıyorsa köprü başlamamıştır (`win-loopback.exe bulunamadı` olabilir).
 - Anti-cheat/DLL enjeksiyonu kullanılmaz; yalnızca Windows'un resmi API'si kullanılır.
@@ -54,6 +55,8 @@ npm run build:loopback
 6. Kullanıcıların uygulaması yeni sürümü kendisi indirir ve kurar.
 
 ### Notlar
+- **Dosya adında boşluk olmamalı.** `package.json` → `build.nsis.artifactName` = `Voxa-Desktop-Setup-${version}.${ext}`. Boşluklu adla (`Voxa Desktop Setup x.exe`) yüklenen dosyayı GitHub `Voxa.Desktop.Setup.x.exe` olarak yeniden adlandırıyor, `latest.yml` ise `Voxa-Desktop-Setup-x.exe` diyor → indirme 404 veriyor ve hiçbir kullanıcı güncellenmiyor (1.0.5 ve 1.0.6 bu yüzden dağıtılamadı).
+- Release'den sonra kontrol: `latest.yml` içindeki `url:` ile Release'deki `.exe` adı birebir aynı olmalı.
 - Repo public olmalı (private ise uygulama sürümleri indiremez).
 - `autoUpdater` yalnızca `b71c459` commit'inden sonraki sürümlerde var; daha eskiyi kuranlar bir kez elle güncellemelidir.
 - Güncelleme yalnızca paketlenmiş uygulamada çalışır (`app.isPackaged`).
@@ -61,4 +64,5 @@ npm run build:loopback
 
 ## Sürüm Geçmişi
 - **1.0.5:** WASAPI loopback köprüsü eklendi (7.1/THX Spatial desteği).
+- **1.0.7:** Otomatik güncelleme düzeltildi (artifactName boşluksuz, blockmap yükleniyor).
 - **1.0.6:** Electron'da önce yerel köprü; `IAgileObject` düzeltmesiyle pencereye özel ses izolasyonu; UWP PID çözümü; tarayıcı ses fallback zinciri; 30 dk'da bir güncelleme kontrolü.

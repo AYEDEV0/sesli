@@ -1,6 +1,6 @@
 {
   "name": "sesli-livekit-chat",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "private": true,
   "main": "electron/main.js",
   "scripts": {
@@ -44,6 +44,7 @@
       "target": "nsis"
     },
     "nsis": {
+      "artifactName": "Voxa-Desktop-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }
