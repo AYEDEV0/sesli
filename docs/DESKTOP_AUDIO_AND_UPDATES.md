@@ -64,5 +64,6 @@ npm run build:loopback
 
 ## Sürüm Geçmişi
 - **1.0.5:** WASAPI loopback köprüsü eklendi (7.1/THX Spatial desteği).
+- **1.0.8:** `electron/main.js` içinde `stopDesktopAudioLoopback` fonksiyonu modül üst seviyesine taşındı (kapanış/güncelleme sırasındaki `ReferenceError` düzeltildi).
 - **1.0.7:** Otomatik güncelleme düzeltildi (artifactName boşluksuz, blockmap yükleniyor).
 - **1.0.6:** Electron'da önce yerel köprü; `IAgileObject` düzeltmesiyle pencereye özel ses izolasyonu; UWP PID çözümü; tarayıcı ses fallback zinciri; 30 dk'da bir güncelleme kontrolü.

@@ -90,50 +90,6 @@ app.commandLine.appendSwitch("allow-http-screen-capture");
 app.commandLine.appendSwitch("enable-audio-service-sandbox", "false");
 
 let mainWindow;
-
-function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1300,
-    height: 850,
-    minWidth: 900,
-    minHeight: 600,
-    title: "Voxa - Sesli Görüşme ve Ekran Paylaşımı",
-    backgroundColor: "#1e1f22",
-    autoHideMenuBar: true,
-    webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
-      nodeIntegration: false,
-      contextIsolation: true,
-      webSecurity: true,
-    },
-  });
-
-  // Otomatik Medya İzinleri (Mikrofon, Kamera, Ekran Paylaşımı)
-  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    const allowedPermissions = ["media", "display-capture", "notifications"];
-    if (allowedPermissions.includes(permission)) {
-      callback(true);
-    } else {
-      callback(false);
-    }
-  });
-
-  // Tarayıcı içi doğrudan indirmelerde Windows Farklı Kaydet penceresi aç
-  session.defaultSession.on("will-download", (event, item, webContents) => {
-    const downloadsFolder = app.getPath("downloads");
-    item.setSaveDialogOptions({
-      title: "Dosyayı Kaydet - Voxa",
-      defaultPath: path.join(downloadsFolder, item.getFilename()),
-    });
-    item.once("done", (event, state) => {
-      if (state === "completed") {
-        try {
-          shell.showItemInFolder(item.getSavePath());
-        } catch {}
-      }
-    });
-  });
-
 let pendingDesktopSourceId = null;
 let loopbackProcess = null;
 let loopbackRemainder = Buffer.alloc(0);
@@ -247,6 +203,49 @@ ipcMain.handle("stop-desktop-audio", async () => {
   stopDesktopAudioLoopback();
   return true;
 });
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1300,
+    height: 850,
+    minWidth: 900,
+    minHeight: 600,
+    title: "Voxa - Sesli Görüşme ve Ekran Paylaşımı",
+    backgroundColor: "#1e1f22",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      nodeIntegration: false,
+      contextIsolation: true,
+      webSecurity: true,
+    },
+  });
+
+  // Otomatik Medya İzinleri (Mikrofon, Kamera, Ekran Paylaşımı)
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const allowedPermissions = ["media", "display-capture", "notifications"];
+    if (allowedPermissions.includes(permission)) {
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
+  // Tarayıcı içi doğrudan indirmelerde Windows Farklı Kaydet penceresi aç
+  session.defaultSession.on("will-download", (event, item, webContents) => {
+    const downloadsFolder = app.getPath("downloads");
+    item.setSaveDialogOptions({
+      title: "Dosyayı Kaydet - Voxa",
+      defaultPath: path.join(downloadsFolder, item.getFilename()),
+    });
+    item.once("done", (event, state) => {
+      if (state === "completed") {
+        try {
+          shell.showItemInFolder(item.getSavePath());
+        } catch {}
+      }
+    });
+  });
 
   // Display Media (Ekran Paylaşımı) İşleyicisi - Electron ortamında getDisplayMedia çağrısını aktifleştirir
   session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
